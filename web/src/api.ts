@@ -1,7 +1,7 @@
 // Calls to the app server. In the sandbox every call that acts as a person names them in the
 // x-chat-user header. On a company's own server the browser's session cookie says who is calling,
 // and the header is ignored.
-import type { BlockView, CardView, CertificateView, CompaniesView, Conversation, Holding, InvitationView, Me, Member, Message, NetworkInfo, Overview, Person, Reach, Receipt, Role, Scope, SessionUser, Status, Thread, TxView, Version } from "./types";
+import type { BlockView, CardView, CertificateView, CompaniesView, Conversation, Holding, InvitationView, Me, Member, Message, NetworkInfo, Overview, Person, ProposalView, Reach, Receipt, Revocations, Role, Scope, SessionUser, Status, Thread, TxView, Version } from "./types";
 
 /** Sent to the window when the server says the session is over, so the app can show the sign-in screen. */
 export const SIGNED_OUT = "chat:signed-out";
@@ -66,7 +66,8 @@ export const account = {
   invite: (token: string) => call<{ handle: string; name: string; id: string; first: boolean }>(null, "GET", `/invites/${encodeURIComponent(token)}`),
   accept: (token: string, password: string) => call<{ user: SessionUser }>(null, "POST", `/invites/${encodeURIComponent(token)}`, { password }),
   changePassword: (current: string, next: string) => call<{ ok: true }>(null, "POST", "/me/password", { current, next }),
-  people: () => call<{ people: Member[] }>(null, "GET", "/admin/people"),
+  people: () => call<{ people: Member[]; revocations: Revocations }>(null, "GET", "/admin/people"),
+  remove: (handle: string) => call<{ person: Member; revocations: Revocations; unfinished: string | null }>(null, "DELETE", `/admin/people/${encodeURIComponent(handle)}`),
   add: (input: { handle: string; name: string; title: string; role: Role }) => call<Added>(null, "POST", "/admin/people", input),
   newLink: (handle: string) => call<Added>(null, "POST", `/admin/people/${encodeURIComponent(handle)}/link`),
   setRole: (handle: string, role: Role) => call<{ person: Member }>(null, "PATCH", `/admin/people/${encodeURIComponent(handle)}`, { role }),
@@ -76,6 +77,11 @@ export const account = {
   checkCard: (text: string) => call<CardView>(null, "POST", "/admin/cards/check", { text }),
   reachCard: (text: string) => call<Reach>(null, "POST", "/admin/cards/reach", { text }),
   startWorkspace: (name: string, cards: string[]) => call<CompaniesView & { channel: string; invitation: string }>(null, "POST", "/admin/workspaces", { name, cards }),
+  proposals: (channel: string) => call<{ proposals: ProposalView[] }>(null, "GET", `/admin/workspaces/${encodeURIComponent(channel)}/proposals`),
+  proposeAdding: (channel: string, text: string) => call<{ proposal: ProposalView; submitted: boolean }>(null, "POST", `/admin/workspaces/${encodeURIComponent(channel)}/proposals`, { kind: "add", text }),
+  proposeRemoving: (channel: string, company: string) => call<{ proposal: ProposalView; submitted: boolean }>(null, "POST", `/admin/workspaces/${encodeURIComponent(channel)}/proposals`, { kind: "remove", company }),
+  agreeTo: (channel: string, id: string) => call<{ proposal: ProposalView; submitted: boolean }>(null, "POST", `/admin/workspaces/${encodeURIComponent(channel)}/proposals/${encodeURIComponent(id)}/approve`),
+  withdraw: (channel: string, id: string) => call<{ proposal: ProposalView }>(null, "POST", `/admin/workspaces/${encodeURIComponent(channel)}/proposals/${encodeURIComponent(id)}/withdraw`),
   invitationOf: (channel: string) => call<{ invitation: string }>(null, "GET", `/admin/workspaces/${encodeURIComponent(channel)}/invitation`),
   checkInvitation: (text: string) => call<InvitationView>(null, "POST", "/admin/invitations/check", { text }),
   acceptInvitation: (text: string) => call<InvitationView & CompaniesView>(null, "POST", "/admin/invitations/accept", { text }),

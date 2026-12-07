@@ -37,12 +37,38 @@ export interface WriteView {
   valueHash?: string;
 }
 
+/** What a channel's own rules say once a change to them is in force, as far as the chat shows it. */
+export interface ConfigView {
+  /** The companies on the channel. */
+  orgs: string[];
+  /** For each company, a mark of the list of revoked certificates it has written into the rules. "" for none. */
+  revoked: Record<string, string>;
+  /** The companies whose administrators signed the change. None for a channel's first block. */
+  signers: string[];
+  /** True for the channel's first block, which sets the rules it starts with. */
+  first: boolean;
+  /** The first two facts as the rules stood before this change. Added by the feed, which reads the blocks in order. */
+  before?: { orgs: string[]; revoked: Record<string, string> };
+  /** Names of companies as the proposals about them gave them. Added by the feed. */
+  names?: Record<string, string>;
+}
+
+/** What a proposal to change the channel's companies is about: adding one, one leaving of its own accord, or one being removed. */
+export interface ProposalSubject {
+  change: "add" | "leave" | "remove";
+  name: string;
+}
+
 export interface TxView {
   txId: string;
   /** Position in the block. */
   index: number;
   /** "transaction" for a chaincode call, "config" for a change to the channel's own rules. */
   type: "transaction" | "config" | "other";
+  /** Set for a "config" transaction that could be read. */
+  config?: ConfigView;
+  /** Set for a call that makes, signs or closes a proposal about the channel's companies. Added by the feed. */
+  about?: ProposalSubject;
   at: string;
   creator: Party | null;
   chaincode: string;
@@ -109,6 +135,9 @@ function party(serialized: Uint8Array): Party | null {
   }
 }
 
+/** One value from the JSON document a call carries. A long document is kept cut short, so it is not parsed whole. */
+export const fieldOf = (text: string | undefined, key: string): string => new RegExp(`"${key}":"([^"\\\\]*)"`).exec(text ?? "")?.[1] ?? "";
+
 /** Text is shown as it is. Anything else, such as the protobuf arguments of a lifecycle call, by its size. */
 function readable(bytes: Uint8Array, limit = 2000): string {
   const text = Buffer.from(bytes).toString("utf8");
@@ -155,6 +184,40 @@ function rwsetOf(results: Uint8Array): { reads: ReadView[]; writes: WriteView[] 
   return { reads, writes };
 }
 
+/**
+ * Reads a block that changes the channel's own rules. Such a block carries the whole of the rules
+ * as they now stand, and the request that led to them, with the signatures it gathered.
+ */
+function configOf(data: Uint8Array): ConfigView | undefined {
+  try {
+    const envelope = common.ConfigEnvelope.deserializeBinary(data);
+    const application = envelope.getConfig()?.getChannelGroup()?.getGroupsMap().get("Application");
+    if (!application) return undefined;
+    const orgs: string[] = [];
+    const revoked: Record<string, string> = {};
+    application.getGroupsMap().forEach((group, name) => {
+      orgs.push(name);
+      revoked[name] = "";
+      const value = group.getValuesMap().get("MSP")?.getValue_asU8();
+      if (!value) return;
+      const lists = msp.FabricMSPConfig.deserializeBinary(msp.MSPConfig.deserializeBinary(value).getConfig_asU8()).getRevocationListList_asU8();
+      if (lists.length > 0) revoked[name] = createHash("sha256").update(Buffer.concat(lists.map((list) => Buffer.from(list)))).digest("hex").slice(0, 16);
+    });
+    const signers: string[] = [];
+    const request = envelope.getLastUpdate();
+    if (request) {
+      const update = common.ConfigUpdateEnvelope.deserializeBinary(common.Payload.deserializeBinary(request.getPayload_asU8()).getData_asU8());
+      for (const signature of update.getSignaturesList()) {
+        const who = party(common.SignatureHeader.deserializeBinary(signature.getSignatureHeader_asU8()).getCreator_asU8());
+        if (who && !signers.includes(who.msp)) signers.push(who.msp);
+      }
+    }
+    return { orgs: orgs.sort(), revoked, signers, first: false };
+  } catch {
+    return undefined;
+  }
+}
+
 /** Decodes one transaction envelope. The validation result is not in the envelope: see decodeBlock. */
 export function decodeEnvelope(bytes: Uint8Array, index = 0): TxView {
   const envelope = common.Envelope.deserializeBinary(bytes);
@@ -181,6 +244,7 @@ export function decodeEnvelope(bytes: Uint8Array, index = 0): TxView {
     validation: "",
     valid: false,
   };
+  if (tx.type === "config") tx.config = configOf(payload.getData_asU8());
   if (tx.type !== "transaction") return tx;
 
   for (const action of peer.Transaction.deserializeBinary(payload.getData_asU8()).getActionsList()) {
@@ -236,6 +300,7 @@ export function decodeBlock(channel: string, block: common.Block): BlockView {
     const code = filter[index] ?? peer.TxValidationCode.NOT_VALIDATED;
     tx.validation = validationNames.get(code) ?? String(code);
     tx.valid = code === peer.TxValidationCode.VALID;
+    if (tx.config) tx.config.first = number === 0;
     return tx;
   });
   return { channel, number, hash: blockHash(number, previousHash, dataHash), previousHash: hex(previousHash), dataHash: hex(dataHash), txs };

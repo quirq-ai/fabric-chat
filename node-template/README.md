@@ -2,7 +2,7 @@
 
 This folder is everything one company needs to run its own team chat on its own Hyperledger Fabric node, and to share a workspace with other companies that do the same: three files, and Docker.
 
-These files belong to release 0.3.0 of [Fabric Chat](https://github.com/quirq-ai/fabric-chat). Its three images are public on GitHub's container registry, and `./chat up` downloads them: there is nothing to build and no account to make.
+These files belong to release 0.4.0 of [Fabric Chat](https://github.com/quirq-ai/fabric-chat). Its three images are public on GitHub's container registry, and `./chat up` downloads them: there is nothing to build and no account to make.
 
 | File | What it is |
 | --- | --- |
@@ -60,7 +60,7 @@ Run `./chat up` again whenever you like. Whatever is already in place is left al
 
 If the server itself restarts, everything on it starts again by itself. In testing a company answered within two seconds of its server's Docker being up, and people were still signed in.
 
-## 3. Add people
+## 3. Add people, and remove them
 
 An administrator signs in, opens **People** in the left rail and chooses **Add a person**.
 
@@ -75,17 +75,31 @@ If every administrator is locked out, whoever runs the server can let one back i
 ./chat admin-link
 ```
 
+### Removing a person
+
+In **People**, choose **Remove** next to their name. It cannot be undone.
+
+- **They are locked out at once.** Their sessions end, and their password and any link stop working.
+- **Their certificate is revoked and their key destroyed.** The company's certificate authority revokes the certificate, and the server deletes the key it signed with.
+- **Every workspace is told.** The list of revoked certificates is written into each workspace's rules, the shared ones included. From that block on, every company's node refuses the certificate. In testing that took 2 to 5 seconds.
+- **So is every workspace you join later.** The list travels with your company's card, so a workspace your company is put on refuses those certificates from its first block. Hand out your card as it is now, not a copy saved before your last removal.
+- **What they wrote stays**, under their name, and the directory says when they left.
+- **Their handle is never used again.** A handle is one person's for good.
+
+If another company's node is away, the person is still locked out at once. The server finishes the rest by itself when it can, and **People** says which workspaces are still to be told.
+
 ## 4. Share a workspace with another company
 
 Any two companies that each run this server can share a workspace: a second ledger, held by exactly the two of them. Their servers must be able to reach each other, which is section 5. An administrator opens **Other companies** in the left rail.
 
-1. **Swap cards.** Copy your company's card and send it to the other company's administrator, by email or any other way. Ask for theirs. A card holds a company's name, its root certificate and where its nodes are, and nothing secret.
+1. **Swap cards.** Copy your company's card and send it to the other company's administrator, by email or any other way. Ask for theirs. A card holds a company's name, its root certificate, where its nodes are and, once it has removed someone, its list of revoked certificates. Nothing in it is secret.
 2. **One of you starts the workspace.** Choose **Start a workspace**, give it a name and paste the other company's card. You get an invitation to send back.
 3. **The other accepts.** Choose **Accept an invitation**, paste it, look at who is in it, and accept.
 
 The two nodes then agree on the rules by themselves, and the workspace appears at the left edge of the chat for everyone at both companies. Nobody has to click again.
 
 - **Check the fingerprint.** A card shows a fingerprint of the company's root certificate. Read it to the other administrator by phone or in person the first time. It is how you know the card was not swapped on the way.
+- **Your node checks a card as you paste it.** Its certificates must be signed under its root certificate, and its addresses must be the ones its orderer's certificate was made for. A card that does not add up is refused there, with the reason, and nothing can be started with it.
 - **The app says whether your server reaches theirs.** When you paste a card, and again when you check an invitation, your node tries the other company's peer and orderer. It tells you if one does not answer, and it tells you if what answers is not that company's node: its certificate must be signed under the root certificate on the card. Whether their server reaches yours shows on their side, the same way.
 - **Your node checks the invitation.** Before it joins, it works out what the workspace's first block should say for the cards in the invitation, and joins only if the block says exactly that: these companies, each with one vote, and no others.
 - **Three or more companies.** Paste several cards when you start the workspace, and send every company the same invitation. The workspace is usable as soon as more than half have accepted.
@@ -96,7 +110,33 @@ What to know about a shared workspace:
 - A message can take a few seconds longer just after a company's node stops or starts, and while a company that was invited has not accepted yet. The app offers the message to the workspace's orderers again until one takes it, for up to half a minute. If a message is refused, `./chat logs app` says which orderers did not take it.
 - Each company on it holds a full copy of every open channel, and of every conversation its people are in. A conversation among your own people only stays on your node: the others receive hashes.
 - In a workspace of three or more, a conversation among people of two of the companies is still kept by all of them. The app says so before you create it.
-- The list of companies cannot be changed afterwards, and a company cannot leave. Start a new workspace instead.
+
+### One company more, or one fewer
+
+The companies on a workspace can change when more than half of them agree. Open **Other companies** and find the workspace.
+
+**Adding a company:**
+
+1. Choose **Add a company** and paste the new company's card. That makes a proposal, which your node signs.
+2. The other companies' administrators see the proposal in the same place and choose **Agree**. Each node checks that the change does what the proposal says before it signs.
+3. Once more than half of the companies have agreed, yours counted, the company is added. In a workspace of two, that is both.
+4. Any of you copies **Invitation for …** and sends it to the new company, which accepts it as in step 3 above.
+
+- The new company receives everything ever said in the workspace's open channels. It does not receive what a company's people said among themselves.
+- Read the fingerprint in the proposal to the new company's administrator before you agree.
+- Nothing announces a proposal. Tell the other administrators to look under **Other companies**.
+- Whoever made a proposal can withdraw it until it takes effect.
+- One change at a time. A proposal made before another one took effect can no longer be agreed to: the app says so, and it is withdrawn and made again.
+- In testing the new company's node had caught up 10 to 13 seconds after it accepted.
+
+**Leaving.** **Leave this workspace** makes a proposal to take your own company off. It takes effect once more than half of all the companies have agreed, yours counted. About half a minute later the workspace disappears for your people. Your node keeps the copy it had, and the app no longer shows it. Its peer goes on asking the other companies for new blocks, about once a minute, and is turned away each time.
+
+**Removing another company.** On a workspace of three or more, **Remove a company** makes a proposal to take another company off. It works the same way and does not need that company's agreement: in a workspace of three, two can remove the third. The company concerned sees the proposal too.
+
+- All of this needs rules 2: see "A new release".
+- When a company leaves a workspace of three, both of the two that remain must be running for it to take messages.
+- Neither is undone with a click. A company that left or was removed is added again like any other: the others propose it and agree, and it accepts a new invitation. Its node then reads what it missed. In testing a company that had been off a workspace for ten minutes was ready two seconds after it accepted.
+- A workspace of two losing one of its companies was not tried.
 
 ## 5. Put it on the internet
 
@@ -170,8 +210,8 @@ Restore a backup once, onto one server. Two servers running as the same company 
 | Command | What it does |
 | --- | --- |
 | `./chat up` | Start everything. Safe to run again |
-| `./chat status` | What is running, where the chat is, whether the node is open, and how many blocks the ledger holds |
-| `./chat logs app` | What one part has printed: `app`, `agent`, `proxy`, `peer`, `orderer`, `ca`, `couchdb` or `chaincode` |
+| `./chat status` | What is running, where the chat is, whether the node is open, and for each workspace how many blocks the ledger holds and which rules it runs |
+| `./chat logs app` | What one part has printed: `app`, `agent`, `proxy`, `peer`, `orderer`, `ca`, `couchdb`, `rules2` (the chat's rules, number 2) or `chaincode` (rules 1) |
 | `./chat restart` | Restart the chat app, for example after changing the company's name. People stay signed in |
 | `./chat admin-link [handle]` | A new one-time link for an administrator |
 | `./chat backup` | Copy everything into one locked file in `backups/` |
@@ -189,9 +229,18 @@ Restore a backup once, onto one server. Two servers running as the same company 
 3. Set `release` in `company.json` to the new version.
 4. Run `./chat up`.
 
-If the files and the release do not match, `./chat up` says so and changes nothing. In testing a company moved from 0.2.0 to 0.3.0 in about 20 seconds, with people still signed in.
+If the files and the release do not match, `./chat up` says so and changes nothing. In testing a company moved from 0.3.0 to 0.4.0 in 20 to 30 seconds, with people still signed in.
 
-A release that leaves the chat's rules as they are can be taken by each company in its own time: two companies kept talking with one on 0.2.0 and the other on 0.3.0. A release that changes the rules must be taken by every company in a shared workspace, and moving the rules is not built yet.
+### The chat's rules have numbers
+
+A release may bring newer rules for the chat. Release 0.3.0 ran rules 1. Release 0.4.0 brings rules 2, which removing a person and changing a workspace's companies need. A server on 0.4.0 runs both.
+
+- **Your own workspace moves at once**, when the server first starts the new release.
+- **A shared workspace moves when every company on it runs the new release.** Each node says that it is ready, and the move happens when the last one has. Nobody has to do anything.
+- **Until then it carries on under the old rules**, and every company can still take part. In testing two companies kept talking with one on 0.3.0 and one on 0.4.0, and their workspace moved four seconds after the second arrived.
+- **A person can be removed in the meantime.** Their certificate is revoked everywhere at once. The directory of a workspace still on rules 1 says they left once that workspace has moved.
+- `./chat status` shows which rules each workspace runs. **Other companies** shows who a workspace is waiting for.
+- A server on an older release cannot join a workspace that was started under newer rules. It is told so in plain words.
 
 ## What is kept where
 
@@ -219,9 +268,10 @@ Each of these is a Docker volume on the server, named after the company. A backu
 
 ## Not built yet
 
-- Leaving a shared workspace, or adding a company to one.
-- Removing a person. A person who leaves keeps a working certificate.
-- Moving every company in a shared workspace to a new version of the chat's rules.
 - Backups that run by themselves and leave the server by themselves.
+- Mending a message that was edited after the last backup. See section 6.
+- Renewing a certificate of the company's own authority.
+- Taking back the removal of a person. A company, by contrast, can be added again: see section 4.
+- A sign that a proposal is waiting for your company. An administrator sees it on opening **Other companies**.
 
 The plan for these is in the `fabric-chat` repository, in [docs/many-companies.md](https://github.com/quirq-ai/fabric-chat/blob/main/docs/many-companies.md).

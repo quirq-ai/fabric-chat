@@ -48,32 +48,33 @@ retry 30 join_peer || {
 }
 echo "home workspace: orderer and peer joined (channel \"$CHANNEL\")"
 
-# 3. Install. The package is only a pointer to the chaincode container, so this takes a moment.
-label="${CC_NAME}_${CC_VERSION}"
-package_id="$(cat "$NODE/chaincode/package.id")"
+# 3. Install, once for each set of rules this release runs. A package is only a pointer to a
+#    chaincode container, so this takes a moment.
 installed="$(peer lifecycle chaincode queryinstalled 2>/dev/null || true)"
-if ! grep -q "Package ID: $package_id," <<<"$installed"; then
-  if ! retry 5 peer lifecycle chaincode install "$NODE/chaincode/$label.tar.gz" >"$log" 2>&1; then
-    tail -5 "$log" >&2
-    fail "The chat's rules could not be installed on the peer."
+for number in $(seq "$RULES_OLDEST" "$RULES_NEWEST"); do
+  if ! grep -q "Package ID: $(cat "$(rules_id_file "$number")")," <<<"$installed"; then
+    if ! retry 5 peer lifecycle chaincode install "$NODE/chaincode/$(rules_label "$number").tar.gz" >"$log" 2>&1; then
+      tail -5 "$log" >&2
+      fail "The chat's rules (number $number) could not be installed on the peer."
+    fi
   fi
-fi
+done
 
-committed_sequence() {
-  local found
-  found="$(peer lifecycle chaincode querycommitted -C "$CHANNEL" -n "$CC_NAME" 2>/dev/null || true)"
-  sed -n 's/.*Sequence: \([0-9]*\).*/\1/p' <<<"$found"
-}
+# Which rules the home workspace runs now, and how many times its rules have been set.
+in_force="$(peer lifecycle chaincode querycommitted -C "$CHANNEL" -n "$CC_NAME" --output json 2>/dev/null || echo '{}')"
+sequence="$(jq -r '.sequence // 0' <<<"$in_force" 2>/dev/null || echo 0)"
+running="$(rules_of_version "$(jq -r '.version // empty' <<<"$in_force" 2>/dev/null || true)")"
 
-if [ "$(committed_sequence)" = "$CC_SEQUENCE" ]; then
-  echo "home workspace: the chat's rules ($CC_NAME $CC_VERSION) are already in force"
+if [ "$running" = "$RULES_NEWEST" ]; then
+  echo "home workspace: the chat's rules (number $RULES_NEWEST) are already in force"
 else
-  # 4. Approve. On a shared workspace every company does this for itself, and the rules take effect
-  #    once more than half have. Here there is one company, so one approval is enough.
-  definition=(-C "$CHANNEL" -n "$CC_NAME" -v "$CC_VERSION" --sequence "$CC_SEQUENCE")
+  # 4. Approve. On a shared workspace every company does this for itself. Here there is one
+  #    company, so one approval is enough, and a server that moves to a release with newer rules
+  #    moves its home workspace to them at once.
+  definition=(-C "$CHANNEL" -n "$CC_NAME" -v "$(rules_version "$RULES_NEWEST")" --sequence "$((sequence + 1))")
   ready="$(peer lifecycle chaincode checkcommitreadiness "${definition[@]}" --output json 2>/dev/null || echo '{}')"
   if [ "$(jq -r --arg id "$COMPANY_ID" '.approvals[$id] // false' <<<"$ready")" != "true" ]; then
-    if ! retry 10 peer lifecycle chaincode approveformyorg "${ORDERER[@]}" "${definition[@]}" --package-id "$package_id" >"$log" 2>&1; then
+    if ! retry 10 peer lifecycle chaincode approveformyorg "${ORDERER[@]}" "${definition[@]}" --package-id "$(cat "$(rules_id_file "$RULES_NEWEST")")" >"$log" 2>&1; then
       tail -5 "$log" >&2
       fail "The chat's rules could not be approved."
     fi
@@ -85,13 +86,17 @@ else
     tail -5 "$log" >&2
     fail "The chat's rules could not be committed."
   fi
-  echo "home workspace: the chat's rules ($CC_NAME $CC_VERSION) are in force"
+  if [ -n "$running" ]; then
+    echo "home workspace: moved from rules $running to rules $RULES_NEWEST"
+  else
+    echo "home workspace: the chat's rules (number $RULES_NEWEST) are in force"
+  fi
 fi
 
 # 6. Ask for the (perhaps still empty) directory once, so the peer connects to its chaincode
 #    container now rather than on the first message.
 if ! retry 20 peer chaincode query -C "$CHANNEL" -n "$CC_NAME" -c '{"Args":["Directory"]}' >/dev/null 2>"$log"; then
   tail -3 "$log" >&2
-  fail "The peer cannot reach the chaincode container. See: ./chat logs chaincode"
+  fail "The peer cannot reach the chaincode container. See: ./chat logs rules$RULES_NEWEST"
 fi
 echo "the peer reaches its chaincode"

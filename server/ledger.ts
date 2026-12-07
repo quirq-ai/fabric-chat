@@ -6,7 +6,7 @@
 import type { CloseableAsyncIterable } from "@hyperledger/fabric-gateway";
 import type { common } from "@hyperledger/fabric-protos";
 import { network, type OrgConfig } from "./config";
-import { decodeBlock, type BlockView, type TxView } from "./decode";
+import { decodeBlock, fieldOf, type BlockView, type ConfigView, type ProposalSubject, type TxView } from "./decode";
 import { channelOf, translate } from "./fabric";
 import { serviceIdentity } from "./people";
 
@@ -18,6 +18,12 @@ export class Feed {
   state: "starting" | "live" | "down" = "starting";
   error = "";
   private readonly byTx = new Map<string, { block: number; index: number }>();
+  /** The channel's rules as the last block that changed them left them. */
+  private rules: ConfigView | null = null;
+  /** What each proposal about the channel's companies is about, by its number. */
+  private readonly proposals = new Map<string, ProposalSubject>();
+  /** Companies' names as proposals gave them: a company that is being added is not known to this server yet. */
+  private readonly named: Record<string, string> = {};
   private readonly listeners = new Set<Listener>();
   private stream: CloseableAsyncIterable<common.Block> | null = null;
   private stopped = false;
@@ -49,9 +55,37 @@ export class Feed {
 
   private add(block: BlockView): void {
     if (block.number !== this.blocks.length) return;
+    for (const tx of block.txs) this.explain(tx);
     this.blocks.push(block);
     block.txs.forEach((tx, index) => this.byTx.set(tx.txId, { block: block.number, index }));
     for (const listener of this.listeners) listener(block);
+  }
+
+  /**
+   * Adds to a transaction what only the blocks before it can tell: how the rules stood before a
+   * change to them, and what the proposal that a signature or a withdrawal belongs to is about.
+   */
+  private explain(tx: TxView): void {
+    if (tx.config) {
+      if (this.rules) tx.config.before = { orgs: this.rules.orgs, revoked: this.rules.revoked };
+      tx.config.names = { ...this.named };
+      this.rules = tx.config;
+      return;
+    }
+    if (tx.chaincode === "_lifecycle" || !["Propose", "Approve", "Close"].includes(tx.fn)) return;
+    const details = tx.args[0];
+    if (tx.fn !== "Propose") {
+      // A proposal is numbered after the transaction that made it.
+      tx.about = this.proposals.get(fieldOf(details, "id"));
+      return;
+    }
+    const company = fieldOf(details, "company");
+    const name = fieldOf(details, "name") || company;
+    if (!name) return;
+    const by = tx.creator ? `${tx.creator.name}@${tx.creator.msp}` : "";
+    tx.about = { change: fieldOf(details, "kind") === "add" ? "add" : by.endsWith(`@${company}`) ? "leave" : "remove", name };
+    this.proposals.set(`p-${tx.txId.slice(0, 16)}`, tx.about);
+    if (company) this.named[company] = name;
   }
 
   /** Calls listener for every block from now on. Returns the function that stops it. */

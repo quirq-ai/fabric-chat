@@ -3,8 +3,12 @@
 // in place and one after the other, as would happen between real companies.
 //
 // It needs the older release's files and its three images on this machine:
-//   npm run test:upgrade -- scripts/releases/0.2.0 0.2.0
+//   npm run test:upgrade -- scripts/releases/0.3.0 0.3.0
 // scripts/releases keeps the chat script and compose files each earlier release came with.
+//
+// When the newer release brings newer rules for the chat, the check also follows a shared
+// workspace through the move: it stays on the old rules, and usable, until both companies run the
+// newer release, and then moves by itself.
 //
 // It uses ports 4795 to 4797 on this machine.
 import fs from "node:fs";
@@ -12,7 +16,7 @@ import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { Browser, checker, docker, root, sleep, tokenOf, version } from "./lib.mjs";
+import { askedAgain, Browser, checker, discard, discardContainers, docker, engineNote, engineSlipped, images, root, sleep, tokenOf, version } from "./lib.mjs";
 
 const [from, older] = process.argv.slice(2);
 if (!from || !older || !fs.existsSync(path.join(from, "chat"))) {
@@ -35,7 +39,7 @@ function company(name, id, port, admin) {
     admin: { handle: admin, name: admin[0].toUpperCase() + admin.slice(1), title: "" },
     listen: { address: "127.0.0.1", port },
     dockerNetwork: "fabric-chat-upgrade",
-    images: "fabric-chat",
+    images,
     release: older,
   };
   const one = {
@@ -47,11 +51,16 @@ function company(name, id, port, admin) {
     browser: new Browser(`http://localhost:${port}`),
     save: (changed = {}) => fs.writeFileSync(path.join(dir, "company.json"), JSON.stringify(Object.assign(settings, changed), null, 2) + "\n"),
     chat: (...args) => {
-      const result = spawnSync("sh", ["./chat", ...args], { cwd: dir, encoding: "utf8" });
-      return { status: result.status, text: `${result.stdout}${result.stderr}` };
+      // ./chat up and ./chat status are safe to run again, and are when Docker's own engine slips: see lib.mjs.
+      for (let attempt = 1; ; attempt++) {
+        const result = spawnSync("sh", ["./chat", ...args], { cwd: dir, encoding: "utf8" });
+        const text = `${result.stdout}${result.stderr}`;
+        if (result.status === 0 || attempt === 4 || !["up", "status"].includes(args[0]) || !engineSlipped(text)) return { status: result.status, text };
+        askedAgain.push(`./chat ${args[0]} at ${name}`);
+      }
     },
     files: (folder) => ["chat", "compose.yaml", "compose.together.yaml"].forEach((file) => (fs.existsSync(path.join(folder, file)) ? fs.copyFileSync(path.join(folder, file), path.join(dir, file)) : fs.rmSync(path.join(dir, file), { force: true }))),
-    images: () => docker(["ps", "--filter", `label=com.docker.compose.project=chat-${id.replaceAll(".", "-")}`, "--format", "{{.Image}}"]).split("\n").filter((image) => image.startsWith("fabric-chat-")),
+    images: () => docker(["ps", "--filter", `label=com.docker.compose.project=chat-${id.replaceAll(".", "-")}`, "--format", "{{.Image}}"]).split("\n").filter((image) => image.startsWith(`${images}-`)),
     async answering(seconds = 90) {
       for (let i = 0; i < seconds; i++) {
         if ((await one.browser.get("/api/health").catch(() => ({ status: 0 }))).status === 200) return true;
@@ -78,7 +87,11 @@ function company(name, id, port, admin) {
       return { ok: up.status === 0 && up.text.includes("is up."), seconds: Math.round((Date.now() - started) / 1000), text: up.text };
     },
     remove() {
-      if (fs.existsSync(path.join(dir, ".env")) && one.chat("wipe", id).status !== 0) docker(["compose", "down", "--volumes", "--remove-orphans"], { cwd: dir, allowFailure: true });
+      if (fs.existsSync(path.join(dir, ".env"))) {
+        // The containers go by force. ./chat wipe then removes what is left, as a company would.
+        discardContainers(dir);
+        if (one.chat("wipe", id).status !== 0) discard(dir);
+      }
       fs.rmSync(dir, { recursive: true, force: true });
     },
   };
@@ -98,6 +111,18 @@ async function until(test, seconds = 120) {
   }
   return -1;
 }
+/** Which of the chat's numbered rules a workspace runs, as a company's administrator is shown it. An older release shows none: it has only one set. */
+const rulesOf = async (browser, channel) => (await browser.get("/api/admin/companies")).data?.workspaces.find((w) => w.channel === channel) ?? {};
+/** The same for a company's own workspace, read from ./chat status. */
+const homeRules = (one) => {
+  // On a Docker that slips, ./chat status can come back without its table. It is asked again, and that is noted.
+  for (let attempt = 1; ; attempt++) {
+    const found = /^home\s+\d+\s+(\S+)\s/m.exec(one.chat("status").text)?.[1] ?? "";
+    if (found || attempt === 3) return found;
+    askedAgain.push(`./chat status at ${one.name}, which came back without its table`);
+  }
+};
+
 /** One message each way, each read at the other company. */
 async function bothWays(channel, word) {
   let there;
@@ -169,11 +194,41 @@ try {
   const status = first.chat("status");
   check("./chat status says where the chat is and how the node is reached", status.text.includes(`The chat: ${first.base}`) && status.text.includes("over the Docker network"), last(status.text, 8));
 
+  // The newer release may bring newer rules. Its own workspace moves to them at once. A shared one
+  // waits for the other company, and carries on under the old rules meanwhile.
+  const newest = Number(homeRules(first)) || 1;
+  const moving = newest > 1;
+  if (moving) {
+    section(`Rules ${newest}: Upgrade Co is ready, Partner Co is not`);
+    check(`Upgrade Co's own workspace moved to rules ${newest} when it started the new release`, moved.text.includes(`moved from rules ${newest - 1} to rules ${newest}`) && homeRules(first) === String(newest), last(moved.text, 12));
+    const waiting = await until(async () => (await rulesOf(uma, shared)).move?.to === newest, 60);
+    const view = await rulesOf(uma, shared);
+    check(`the shared workspace stays on rules ${newest - 1}, and says who it is waiting for (${waiting} s)`, view.rules === newest - 1 && view.move?.approvals["upgrade.example"] === true && view.move.approvals["partner.example"] !== true, JSON.stringify({ rules: view.rules, move: view.move }));
+    const early = await uma.post(`/api/admin/workspaces/${shared}/proposals`, { kind: "remove", company: "partner.example" });
+    check("what only the newer rules can do is refused there, in plain words", early.status === 409 && early.code === "OLD_RULES", `${early.status} ${early.code} ${early.message}`);
+    const gone = await uma.del("/api/admin/people/omar");
+    check("a person can be removed all the same: the certificate is revoked everywhere, and the directory is told when the workspace has moved", gone.status === 200 && gone.data.person.removed.revoked === true && gone.data.person.removed.marked.join() === "home" && gone.data.revocations.workspaces.every((w) => w.refusing), `${gone.status} ${gone.message} ${JSON.stringify(gone.data?.person.removed ?? {})} ${JSON.stringify(gone.data?.revocations ?? {})}`);
+    talk = await bothWays(shared, "after a certificate was revoked");
+    check(`and the two companies still talk, one on ${version} and one on ${older}`, talk.ok, talk.detail);
+  }
+
   section(`Partner Co moves to release ${version} too`);
   moved = await partner.move();
   check(`./chat up moves it (${moved.seconds} s)`, moved.ok && partner.images().every((image) => image.endsWith(`:${version}`)), last(moved.text, 6));
   talk = await bothWays(shared, `both on ${version}`);
   check(`and the two talk again, both on ${version}`, talk.ok, talk.detail);
+  if (moving) {
+    const seconds = Math.max(await until(async () => (await rulesOf(uma, shared)).rules === newest, 120), await until(async () => (await rulesOf(pat, shared)).rules === newest, 120));
+    const view = await rulesOf(pat, shared);
+    check(`with both on ${version}, the shared workspace moves to rules ${newest} by itself (${seconds} s)`, seconds >= 0 && view.rules === newest && !view.move, JSON.stringify({ rules: view.rules, move: view.move }));
+    talk = await bothWays(shared, `under rules ${newest}`);
+    check("and they talk under the new rules", talk.ok, talk.detail);
+    const marked = await until(async () => (await uma.get("/api/admin/people")).data?.people.find((p) => p.handle === "omar")?.removed?.marked.includes(shared), 60);
+    const entry = (await pat.get(`/api/w/${shared}/overview`)).data?.people.find((p) => p.id === "omar@upgrade.example");
+    check(`the shared workspace's directory now says that the removed person left (${marked} s)`, marked >= 0 && !!entry?.leftAt, JSON.stringify(entry ?? {}));
+    const open = await pat.get(`/api/admin/workspaces/${shared}/proposals`);
+    check("and what the newer rules can do is there for both", open.status === 200 && Array.isArray(open.data.proposals), `${open.status} ${open.code}`);
+  }
 
   section("Switching HTTPS on, and off again");
   first.save({ https: "self-signed", listen: { address: "127.0.0.1", port: 4796 } });
@@ -195,6 +250,7 @@ try {
   check("with it taken out again, plain HTTP is back and the proxy is gone", off.status === 0 && (await uma.get("/api/me")).status === 200 && gone.status === 0 && proxies === "", `${last(off.text)} ${gone.status} ${proxies}`);
 
   console.log(`\n${checks.passed} checks passed, ${failed.length} failed.`);
+  if (engineNote()) console.log(engineNote());
   for (const name of failed) console.log(`  failed: ${name}`);
 } catch (err) {
   failed.push("the check itself");

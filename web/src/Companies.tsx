@@ -6,10 +6,10 @@
 //   2. One of them starts the workspace from the other's card, and sends back an invitation.
 //   3. The other accepts it. The two nodes then agree on the rules by themselves.
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent } from "react";
-import { BadgeCheck, Check, Copy, Download, Hourglass, Plus, TriangleAlert, X } from "lucide-react";
+import { BadgeCheck, Check, CircleMinus, Copy, Download, Hourglass, LogOut, Plus, TriangleAlert, X } from "lucide-react";
 import { ApiError, account } from "./api";
 import { Avatar, Modal, listNames, owned, useNet } from "./bits";
-import type { CardView, CompaniesView, InvitationView, Reach, SharedWorkspace } from "./types";
+import type { CardView, CompaniesView, InvitationView, ProposalView, Reach, SharedWorkspace } from "./types";
 
 const messageOf = (err: unknown, fallback: string) => (err instanceof ApiError ? err.message : fallback);
 
@@ -78,11 +78,11 @@ export function CompaniesDialog({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     void load();
   }, [load]);
-  // While a workspace is on its way to being ready, look again every few seconds.
-  const unsettled = view?.workspaces.some((w) => w.status !== "ready") ?? false;
+  // While a workspace is on its way to being ready, look again every few seconds. Otherwise look
+  // now and then: another company may be added to a workspace, or this one taken off, at any time.
+  const unsettled = view?.workspaces.some((w) => w.status === "waiting" || w.status === "agreeing" || !!w.move) ?? false;
   useEffect(() => {
-    if (!unsettled) return;
-    const timer = window.setInterval(() => void load(), 2500);
+    const timer = window.setInterval(() => void load(), unsettled ? 2500 : 6000);
     return () => window.clearInterval(timer);
   }, [unsettled, load]);
 
@@ -104,7 +104,7 @@ export function CompaniesDialog({ onClose }: { onClose: () => void }) {
           <>
             <section>
               <h3>1 · {owned(company.name)} card</h3>
-              <p className="dim small">Send this to the other company's administrator, and ask for theirs. It holds the company's name, its root certificate and where its nodes are.</p>
+              <p className="dim small">Send this to the other company's administrator, and ask for theirs. It holds the company's name, its root certificate, where its nodes are and, once it has removed someone, its list of revoked certificates.</p>
               <TextToSend text={view.card.text} file={`${view.card.id}.card.txt`} label={`${owned(company.name)} card`} />
               <p className="small">
                 <span className="dim">Fingerprint </span>
@@ -167,10 +167,10 @@ export function CompaniesDialog({ onClose }: { onClose: () => void }) {
               {view.workspaces.length === 0 && <p className="dim">None yet.</p>}
               <ul className="shared-list">
                 {view.workspaces.map((workspace) => (
-                  <WorkspaceRow key={workspace.channel} workspace={workspace} onProblem={setError} />
+                  <WorkspaceRow key={workspace.channel} workspace={workspace} onProblem={setError} onChanged={load} />
                 ))}
               </ul>
-              <p className="dim small">A shared workspace takes messages while more than half of its companies' nodes are running. Leaving one, and adding a company to one, are not built yet.</p>
+              <p className="dim small">A shared workspace takes messages while more than half of its companies' nodes are running. A company is added to one, or leaves one, when more than half of the companies on it agree.</p>
             </section>
           </>
         )}
@@ -215,7 +215,7 @@ function ReachLine({ reach, name }: { reach: Reach | null | undefined; name: str
 }
 
 /** One shared workspace and how far it has got. */
-function WorkspaceRow({ workspace, onProblem }: { workspace: SharedWorkspace; onProblem: (message: string) => void }) {
+function WorkspaceRow({ workspace, onProblem, onChanged }: { workspace: SharedWorkspace; onProblem: (message: string) => void; onChanged: () => void }) {
   const [invitation, setInvitation] = useState("");
   const me = workspace.members.find((m) => m.self);
   const others = workspace.members.filter((m) => !m.self);
@@ -264,7 +264,241 @@ function WorkspaceRow({ workspace, onProblem }: { workspace: SharedWorkspace; on
         </button>
       )}
       {invitation && <TextToSend text={invitation} file={`${workspace.channel}.invitation.txt`} label="The invitation" />}
+      {workspace.status === "left" && (
+        <p className="dim shared-status">
+          {me?.name ?? "This company"} left this workspace{workspace.leftAt ? ` on ${new Date(workspace.leftAt).toLocaleDateString()}` : ""}. Its people can no longer open it.
+        </p>
+      )}
+      {workspace.status === "ready" && <Changes workspace={workspace} onProblem={onProblem} onChanged={onChanged} />}
     </li>
+  );
+}
+
+/** Who is on a ready workspace, and how that changes: proposals to add or remove a company. */
+function Changes({ workspace, onProblem, onChanged }: { workspace: SharedWorkspace; onProblem: (message: string) => void; onChanged: () => void }) {
+  const [list, setList] = useState<ProposalView[] | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [leaving, setLeaving] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [target, setTarget] = useState("");
+  const [text, setText] = useState("");
+  const [card, setCard] = useState<CardView | null>(null);
+  const [busy, setBusy] = useState("");
+  const [invitation, setInvitation] = useState("");
+  const me = workspace.members.find((m) => m.self);
+  const others = workspace.members.filter((m) => !m.self);
+  const chosen = others.find((m) => m.id === target);
+  const usable = workspace.rules >= 2;
+  // An invitation carries the workspace's rules as they stood when it was read. Once the
+  // companies on it change, one that is still on screen is out of date.
+  const companies = workspace.members.map((m) => m.id).join(" ");
+  useEffect(() => {
+    setInvitation("");
+  }, [companies]);
+  /** A company that asks to be taken off is leaving. One that another company names is being removed. */
+  const titleOf = (p: ProposalView) => {
+    if (p.kind === "add") return `Add ${p.company.name}`;
+    return p.by.endsWith(`@${p.company.id}`) ? `${p.company.name} leaves` : `Remove ${p.company.name}`;
+  };
+
+  const load = useCallback(() => {
+    if (!usable) return Promise.resolve();
+    return account.proposals(workspace.channel).then(
+      (found) => setList(found.proposals),
+      () => undefined,
+    );
+  }, [workspace.channel, usable]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  const open = list?.filter((p) => p.status === "open") ?? [];
+  // Companies that were added and are on the workspace now. One that left and was added again is named once.
+  const added = [...new Map((list ?? []).filter((p) => p.status === "done" && p.kind === "add" && workspace.members.some((m) => m.id === p.company.id)).map((p) => [p.company.id, p] as const)).values()];
+  // Another company may propose a change or agree to one at any moment, so the list is read again
+  // while this is on screen: often while a proposal is open, now and then otherwise.
+  useEffect(() => {
+    if (!usable) return;
+    const timer = window.setInterval(
+      () => {
+        void load();
+        if (open.length > 0) onChanged();
+      },
+      open.length > 0 ? 4000 : 8000,
+    );
+    return () => window.clearInterval(timer);
+  }, [usable, open.length, load, onChanged]);
+
+  const act = async (what: string, run: () => Promise<unknown>) => {
+    setBusy(what);
+    try {
+      await run();
+      setAdding(false);
+      setLeaving(false);
+      setRemoving(false);
+      setTarget("");
+      setText("");
+      setCard(null);
+      await load();
+      onChanged();
+    } catch (err) {
+      onProblem(messageOf(err, "That did not work."));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const ready = workspace.move ? workspace.members.filter((m) => workspace.move!.approvals[m.id]) : [];
+  const behind = workspace.move ? workspace.members.filter((m) => !workspace.move!.approvals[m.id]) : [];
+
+  return (
+    <div className="changes">
+      <p className="dim small">
+        Runs rules {workspace.rules}.
+        {workspace.move &&
+          ` It moves to rules ${workspace.move.to} by itself once every company on it runs a release that knows them. Ready: ${ready.length ? listNames(ready.map((m) => m.name)) : "nobody yet"}. Waiting for: ${listNames(behind.map((m) => m.name))}.`}
+        {!usable && " Adding or removing a company needs rules 2."}
+      </p>
+
+      {open.map((p) => (
+        <div key={p.id} className="link-box proposal">
+          <p className="link-head">
+            <Hourglass size={15} />
+            <span>
+              <b>{titleOf(p)}</b> <span className="mono dim small">{p.company.id}</span>
+            </span>
+          </p>
+          {p.kind === "add" && p.company.fingerprint && (
+            <p className="small">
+              <span className="dim">Fingerprint of its card </span>
+              <Fingerprint value={p.company.fingerprint} />
+              {p.company.known === "different" && <span className="tag wait">Not the certificate this server knows for that company</span>}
+            </p>
+          )}
+          <p className="small">
+            Agreed: {listNames(p.approvals.map((a) => a.name))}. {p.approvals.length} of the {p.needed} needed.
+          </p>
+          {p.kind === "add" && <p className="dim small">Once it is added, {p.company.name} receives everything ever said in this workspace's open channels. Read its fingerprint to its administrator before you agree.</p>}
+          {p.kind === "remove" && <p className="dim small">Once this takes effect, {p.company.name}'s people can no longer open the workspace. Its node keeps the copy it had.</p>}
+          <div className="row end">
+            {p.by.endsWith(`@${me?.id}`) && (
+              <button className="ghost small" disabled={!!busy} onClick={() => act(p.id, () => account.withdraw(workspace.channel, p.id))}>
+                Withdraw
+              </button>
+            )}
+            {!p.mine && (
+              <button className="primary small" disabled={!!busy} onClick={() => act(p.id, () => account.agreeTo(workspace.channel, p.id))}>
+                {busy === p.id ? "Checking and signing…" : "Agree"}
+              </button>
+            )}
+          </div>
+        </div>
+      ))}
+
+      {added.length > 0 && !invitation && (
+        <button
+          className="ghost small"
+          onClick={() =>
+            account.invitationOf(workspace.channel).then(
+              (found) => setInvitation(found.invitation),
+              (err) => onProblem(messageOf(err, "The invitation could not be read.")),
+            )
+          }
+        >
+          <Copy size={13} /> Invitation for {listNames(added.map((p) => p.company.name))}
+        </button>
+      )}
+      {invitation && <TextToSend text={invitation} file={`${workspace.channel}.invitation.txt`} label="The invitation for a company that was added" />}
+
+      {usable && !adding && !leaving && !removing && (
+        <div className="row wrap">
+          <button className="ghost small" onClick={() => setAdding(true)}>
+            <Plus size={13} /> Add a company
+          </button>
+          {/* With two companies, removing the other would need the other's own signature: that is leaving. */}
+          {others.length >= 2 && (
+            <button className="ghost small" onClick={() => setRemoving(true)}>
+              <CircleMinus size={13} /> Remove a company
+            </button>
+          )}
+          <button className="ghost small" onClick={() => setLeaving(true)}>
+            <LogOut size={13} /> Leave this workspace
+          </button>
+        </div>
+      )}
+      {removing && (
+        <div className="link-box remove-box">
+          <p className="link-head">
+            <CircleMinus size={16} />
+            <span>Take another company off this workspace</span>
+          </p>
+          <div className="form">
+            <label>
+              Which company
+              <select value={target} onChange={(e) => setTarget(e.target.value)}>
+                <option value="">Choose a company</option>
+                {others.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name} ({m.id})
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <p className="small">
+            The other companies are asked to agree, and it takes effect once more than half of all the companies have. {chosen ? chosen.name : "The company you choose"} does not have to agree. After that its people can no longer open the
+            workspace, and this cannot be undone from here.
+          </p>
+          <div className="row end">
+            <button
+              className="ghost small"
+              onClick={() => {
+                setRemoving(false);
+                setTarget("");
+              }}
+              disabled={!!busy}
+            >
+              Cancel
+            </button>
+            <button className="primary danger small" disabled={!chosen || !!busy} onClick={() => act("remove", () => account.proposeRemoving(workspace.channel, target))}>
+              {busy === "remove" ? "Writing it down and signing…" : chosen ? `Propose removing ${chosen.name}` : "Propose removing it"}
+            </button>
+          </div>
+        </div>
+      )}
+      {adding && (
+        <div className="form">
+          <p className="dim small">Paste the card of the company to add. The other companies on this workspace are then asked to agree. It is added once more than half have.</p>
+          <PastedCard value={text} onChange={setText} onChecked={setCard} />
+          <div className="row end">
+            <button className="ghost small" onClick={() => setAdding(false)} disabled={!!busy}>
+              Cancel
+            </button>
+            <button className="primary small" disabled={!card || card.known === "self" || !!busy} onClick={() => act("add", () => account.proposeAdding(workspace.channel, text))}>
+              {busy === "add" ? "Writing it down and signing…" : "Propose"}
+            </button>
+          </div>
+        </div>
+      )}
+      {leaving && (
+        <div className="link-box remove-box">
+          <p className="link-head">
+            <LogOut size={16} />
+            <span>
+              Take <b>{me?.name}</b> off this workspace?
+            </span>
+          </p>
+          <p className="small">The other companies are asked to agree, and it takes effect once more than half of all the companies have, this one counted. After that nobody at {me?.name} can open the workspace, and this cannot be undone from here.</p>
+          <div className="row end">
+            <button className="ghost small" onClick={() => setLeaving(false)} disabled={!!busy}>
+              Cancel
+            </button>
+            <button className="primary danger small" disabled={!!busy || !me} onClick={() => act("leave", () => account.proposeRemoving(workspace.channel, me!.id))}>
+              {busy === "leave" ? "Writing it down and signing…" : "Propose leaving"}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 

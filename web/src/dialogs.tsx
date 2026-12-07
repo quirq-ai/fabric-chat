@@ -24,7 +24,7 @@ export function NewConversation({ kind, onClose, onCreated }: NewProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  const others = (chat.overview?.people ?? []).filter((p) => p.id !== chat.user);
+  const others = (chat.overview?.people ?? []).filter((p) => p.id !== chat.user && !p.leftAt);
   const membersOnly = kind === "dm" || !open;
 
   // The same rule the server applies: the smallest scope that covers everyone's company.

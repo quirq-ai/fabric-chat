@@ -15,8 +15,8 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { discard, engineNote, spawnDocker } from "./lib.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const { version } = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
@@ -55,7 +55,7 @@ const section = (title) => console.log(`\n${title}`);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function docker(args, options = {}) {
-  const result = spawnSync("docker", args, { encoding: "utf8", cwd: options.cwd, input: options.input, maxBuffer: 32 * 1024 * 1024 });
+  const result = spawnDocker(args, { cwd: options.cwd, input: options.input });
   if (result.error) throw result.error;
   if (result.status !== 0 && !options.allowFailure) throw new Error(`docker ${args.slice(0, 3).join(" ")} failed:\n${(result.stderr || result.stdout).trim().split("\n").slice(-12).join("\n")}`);
   return result.stdout;
@@ -132,9 +132,9 @@ function bringUp() {
   step("prepare");
   compose(["up", "-d", "--no-deps", "ca", "couchdb"]);
   step("init");
-  compose(["up", "-d", "--no-deps", "peer", "orderer", "chaincode"]);
+  compose(["up", "-d", "--no-deps", "peer", "orderer", "chaincode", "rules2"]);
   step("setup");
-  compose(["up", "-d", "--no-deps", "app"]);
+  compose(["up", "-d", "--no-deps", "agent", "app"]);
 }
 
 function launch() {
@@ -148,7 +148,7 @@ function launch() {
 }
 
 function remove() {
-  compose(["down", "--volumes", "--remove-orphans"], { allowFailure: true });
+  discard(dir);
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
@@ -323,7 +323,7 @@ async function main() {
   section("The nodes, as the app sees them");
   {
     const status = await dana.get("/api/network/status");
-    check("all five of the company's nodes answer", status.data?.nodes.length === 5 && status.data.nodes.every((n) => n.state === "running" && n.controllable === false), JSON.stringify(status.data?.nodes.map((n) => `${n.kind}:${n.state}`)));
+    check("all six of the company's nodes answer", status.data?.nodes.length === 6 && status.data.nodes.every((n) => n.state === "running" && n.controllable === false), JSON.stringify(status.data?.nodes.map((n) => `${n.kind}:${n.state}`)));
     check("the app follows the peer's blocks live", status.data?.ledgers.length === 1 && status.data.ledgers[0].state === "live" && status.data.ledgers[0].height > 5);
     const response = await fetch(`${base}/api/stream`, { headers: { cookie: dana.cookie } });
     const reader = response.body.getReader();
@@ -393,7 +393,8 @@ async function main() {
     const notAdmin = compose(["exec", "-T", "app", "node", "build/operator.mjs", "admin-link", "eve"], { allowFailure: true });
     check("but only for an administrator", !notAdmin.includes("?invite="));
     const status = compose(["run", "--rm", "--no-deps", "-T", "setup", "status"]);
-    check("./chat status reads the ledger's height from the peer", /home\s+\d+\s+\S+/.test(status) && status.includes("chat version 1.0, sequence 1"), status.trim().split("\n").slice(-2).join(" | "));
+    const row = /^home\s+(\d+)\s+(\S+)\s+\S+/m.exec(status);
+    check("./chat status reads the ledger's height from the peer, and says the workspace runs rules 2", Number(row?.[1]) > 0 && row?.[2] === "2", status.trim().split("\n").slice(-2).join(" | "));
   }
 
   section("After a restart, and after losing the app's data for one person");
@@ -430,7 +431,90 @@ async function main() {
     check("and takes new messages", posted.status === 200 && posted.data.receipt.validation === "VALID", posted.message);
   }
 
+  section("Removing a person");
+  {
+    const rae = new Browser();
+    const added = await dana.post("/api/admin/people", { handle: "rae", name: "Rae Tanaka", title: "Temp", role: "member" });
+    const joined = await rae.post(`/api/invites/${tokenOf(added.data?.link ?? `${base}/?invite=none`)}`, { password: "rae chose this one" });
+    const said = await rae.post(`${at("public", "general")}/messages`, { text: "Rae was here." });
+    check("a new person joins and writes", added.status === 200 && joined.status === 200 && said.status === 200, `${added.status} ${joined.status} ${said.status} ${said.message}`);
+
+    // A copy of her certificate and key, taken while she is still here: what a thief with the
+    // run of the server would hold. It is tried against the ledger itself, past the app.
+    const copy = JSON.parse(
+      compose(["exec", "-T", "app", "node", "-e", "const fs=require('fs'),c=require('crypto');const lock=Buffer.from(fs.readFileSync('/app-config/wallet.key','utf8').trim(),'hex');const s=JSON.parse(fs.readFileSync('/data/wallet/rae/key.enc','utf8'));const d=c.createDecipheriv('aes-256-gcm',lock,Buffer.from(s.iv,'base64'));d.setAAD(Buffer.from('rae'));d.setAuthTag(Buffer.from(s.tag,'base64'));console.log(JSON.stringify({cert:fs.readFileSync('/data/wallet/rae/cert.pem','utf8'),key:Buffer.concat([d.update(Buffer.from(s.data,'base64')),d.final()]).toString()}))"]),
+    );
+    const straight = [
+      'import * as grpc from "@grpc/grpc-js";',
+      'import { connect, hash, signers } from "@hyperledger/fabric-gateway";',
+      'import crypto from "node:crypto";',
+      'import fs from "node:fs";',
+      "const given = JSON.parse(process.env.COPY);",
+      'const client = new grpc.Client(given.peer + ":7051", grpc.credentials.createSsl(fs.readFileSync("/app-config/ca-cert.pem")));',
+      "const gateway = connect({ client, identity: { mspId: given.msp, credentials: Buffer.from(given.cert) }, signer: signers.newPrivateKeySigner(crypto.createPrivateKey(given.key)), hash: hash.sha256 });",
+      "try {",
+      '  await gateway.getNetwork("home").getContract("chat").submitTransaction("Post", "public", JSON.stringify({ convId: "general", text: given.text }));',
+      "  console.log(JSON.stringify({ ok: true }));",
+      "} catch (err) {",
+      "  console.log(JSON.stringify({ ok: false, said: [String(err.message), ...(err.details ?? []).map((d) => d.message)].join(' | ') }));",
+      "}",
+      "gateway.close();",
+      "client.close();",
+    ].join("\n");
+    const withCopy = (text) => {
+      const out = compose(["exec", "-T", "-e", `COPY=${JSON.stringify({ ...copy, msp: id, peer: `peer.${id}`, text })}`, "app", "node", "--input-type=module", "-e", straight], { allowFailure: true });
+      try {
+        return JSON.parse(out.trim().split("\n").pop());
+      } catch {
+        return { ok: false, said: `unreadable: ${out.slice(-200)}` };
+      }
+    };
+    const before = withCopy("Written with a copy of Rae's key, while she is here.");
+    check("while she is here, a copy of her key can write straight to the ledger", before.ok === true, before.said);
+
+    const self = await dana.del("/api/admin/people/dana");
+    check("an administrator cannot remove themselves", self.status === 409 && self.code === "REMOVE_SELF", `${self.status} ${self.code}`);
+    const notAdmin = await dev.del("/api/admin/people/rae");
+    check("a member cannot remove anyone", notAdmin.status === 403, `${notAdmin.status} ${notAdmin.code}`);
+
+    const started = Date.now();
+    const removed = await dana.del("/api/admin/people/rae");
+    const took = ((Date.now() - started) / 1000).toFixed(1);
+    check(`an administrator removes her (${took} s)`, removed.status === 200 && removed.data.person.state === "removed" && removed.data.unfinished === null, `${removed.status} ${removed.code} ${removed.message} ${removed.data?.unfinished ?? ""}`);
+    check("her certificate is revoked, and her own workspace's directory says she left", removed.data?.person.removed?.revoked === true && removed.data.person.removed.marked.includes("home"), JSON.stringify(removed.data?.person.removed));
+    check("every workspace's rules now name her certificate as revoked", removed.data?.revocations.revoked >= 1 && removed.data.revocations.workspaces.length === 1 && removed.data.revocations.workspaces.every((w) => w.refusing), JSON.stringify(removed.data?.revocations));
+
+    check("her session is over", (await rae.get("/api/me")).status === 401);
+    const back = await new Browser().post("/api/session", { handle: "rae", password: "rae chose this one" });
+    check("her password no longer signs her in", back.status === 401 && back.code === "WRONG_PASSWORD", `${back.status} ${back.code}`);
+    const link = await dana.post("/api/admin/people/rae/link");
+    check("she cannot be sent a new link", link.status === 410 && link.code === "REMOVED", `${link.status} ${link.code}`);
+    const again = await dana.post("/api/admin/people", { handle: "rae", name: "Another Rae", title: "", role: "member" });
+    check("her handle is never given to somebody else", again.status === 409 && again.code === "HANDLE_TAKEN", `${again.status} ${again.code}`);
+    const twice = await dana.del("/api/admin/people/rae");
+    check("she cannot be removed twice", twice.status === 410 && twice.code === "REMOVED", `${twice.status} ${twice.code}`);
+    const files = compose(["exec", "-T", "app", "ls", "/data/wallet/rae"]).trim().split(/\s+/).join(",");
+    check("her private key is gone from the server, and her certificate is kept", files === "cert.pem", files);
+
+    const after = withCopy("Written with a copy of Rae's key, after she was removed.");
+    check("the ledger itself now refuses the copy of her key", after.ok === false && /revoked|access denied|creator|not valid/i.test(after.said ?? ""), after.said);
+    const thread = await dana.get(`${at("public", "general")}/messages`);
+    const texts = thread.data?.messages.map((m) => m.text) ?? [];
+    check("what she wrote stays, and nothing was written after she left", texts.includes("Rae was here.") && texts.includes("Written with a copy of Rae's key, while she is here.") && !texts.some((t) => t.includes("after she was removed")), texts.slice(-4).join(" | "));
+    const overview = await dana.get("/api/w/home/overview");
+    const entry = overview.data?.people.find((p) => p.id === `rae@${id}`);
+    check("the directory keeps her entry and says when she left", !!entry?.leftAt && entry.leftBy === `dana@${id}`, JSON.stringify(entry));
+    const invite = await dana.post("/api/w/home/conversations", { kind: "channel", name: "with-rae", topic: "", members: [`rae@${id}`] });
+    check("she cannot be added to a conversation any more", invite.status === 403 && invite.code === "CHAT_LEFT", `${invite.status} ${invite.code} ${invite.message}`);
+    const list = await dana.get("/api/admin/people");
+    check("the administrator's list shows her as removed, and who is still here", list.data?.people.find((p) => p.handle === "rae")?.state === "removed" && list.data.people.filter((p) => p.state !== "removed").length >= 3);
+    const still = await dev.post(`${at("public", "general")}/messages`, { text: "Still here, and still writing." });
+    const next = await dana.post("/api/admin/people", { handle: "sol", name: "Sol Aydin", title: "", role: "member" });
+    check("everyone else carries on, and the authority still signs new people", still.status === 200 && next.status === 200, `${still.status} ${still.message} ${next.status} ${next.message}`);
+  }
+
   console.log(`\n${passed} checks passed, ${failed.length} failed. Launch took ${launchSeconds} s.`);
+  if (engineNote()) console.log(engineNote());
   if (failed.length) for (const name of failed) console.log(`  failed: ${name}`);
 }
 

@@ -11,7 +11,8 @@
 //   npm run test:companies -- --keep    leave the three companies running afterwards
 //
 // It uses ports 4791 to 4793 on this machine.
-import { Browser, Company, checker, docker, sleep, tokenOf } from "./lib.mjs";
+import { common, msp } from "@hyperledger/fabric-protos";
+import { Browser, Company, checker, docker, engineNote, sleep, tokenOf } from "./lib.mjs";
 
 const keep = process.argv.includes("--keep");
 const dockerNetwork = "fabric-chat-check";
@@ -69,8 +70,70 @@ async function eventually(what, send, seconds = 60) {
   return answer;
 }
 
+/** Waits until something a company's own app answers is so. Returns the seconds it took, or -1. */
+async function until(test, seconds = 90) {
+  const started = Date.now();
+  while (Date.now() - started < seconds * 1000) {
+    if (await test().catch(() => false)) return Math.round((Date.now() - started) / 1000);
+    await sleep(2000);
+  }
+  return -1;
+}
+
+/**
+ * A copy of a person's certificate and key, taken from their company's server while they are still
+ * there: what a thief with the run of that server would hold.
+ */
+function copyOfKey(company, handle) {
+  const script = `const fs=require('fs'),c=require('crypto');const lock=Buffer.from(fs.readFileSync('/app-config/wallet.key','utf8').trim(),'hex');const s=JSON.parse(fs.readFileSync('/data/wallet/${handle}/key.enc','utf8'));const d=c.createDecipheriv('aes-256-gcm',lock,Buffer.from(s.iv,'base64'));d.setAAD(Buffer.from('${handle}'));d.setAuthTag(Buffer.from(s.tag,'base64'));console.log(JSON.stringify({cert:fs.readFileSync('/data/wallet/${handle}/cert.pem','utf8'),key:Buffer.concat([d.update(Buffer.from(s.data,'base64')),d.final()]).toString()}))`;
+  return { ...JSON.parse(company.compose(["exec", "-T", "app", "node", "-e", script])), msp: company.id };
+}
+
+/**
+ * Writes with such a copy straight to the ledger, past every app, through the peer of whichever
+ * company is given: the person's own, or another one on the same workspace.
+ */
+function writeWith(copy, through, channel, text, call = "Post") {
+  const script = [
+    'import * as grpc from "@grpc/grpc-js";',
+    'import { connect, hash, signers } from "@hyperledger/fabric-gateway";',
+    'import crypto from "node:crypto";',
+    'import fs from "node:fs";',
+    "const given = JSON.parse(process.env.COPY);",
+    'const client = new grpc.Client(given.peer + ":7051", grpc.credentials.createSsl(fs.readFileSync("/app-config/ca-cert.pem")));',
+    "const gateway = connect({ client, identity: { mspId: given.msp, credentials: Buffer.from(given.cert) }, signer: signers.newPrivateKeySigner(crypto.createPrivateKey(given.key)), hash: hash.sha256 });",
+    "try {",
+    '  const contract = gateway.getNetwork(given.channel).getContract("chat");',
+    '  if (given.call === "Join") await contract.submitTransaction("Join", JSON.stringify({ name: "A copy of a key", title: "" }));',
+    '  else await contract.submitTransaction("Post", "public", JSON.stringify({ convId: "general", text: given.text }));',
+    "  console.log(JSON.stringify({ ok: true }));",
+    "} catch (err) {",
+    "  console.log(JSON.stringify({ ok: false, said: [String(err.message), ...(err.details ?? []).map((d) => d.message)].join(' | ') }));",
+    "}",
+    "gateway.close();",
+    "client.close();",
+  ].join("\n");
+  const out = through.compose(["exec", "-T", "-e", `COPY=${JSON.stringify({ ...copy, peer: `peer.${through.id}`, channel, text, call })}`, "app", "node", "--input-type=module", "-e", script], { allowFailure: true });
+  try {
+    return JSON.parse(out.trim().split("\n").pop());
+  } catch {
+    return { ok: false, said: `unreadable: ${out.slice(-200)}` };
+  }
+}
+
+/** How many lists of revoked certificates a workspace's first block holds for one company. */
+function listsIn(blockBase64, id) {
+  const block = common.Block.deserializeBinary(Buffer.from(blockBase64, "base64"));
+  const envelope = common.Envelope.deserializeBinary(block.getData().getDataList_asU8()[0]);
+  const config = common.ConfigEnvelope.deserializeBinary(common.Payload.deserializeBinary(envelope.getPayload_asU8()).getData_asU8()).getConfig();
+  const value = config.getChannelGroup().getGroupsMap().get("Application").getGroupsMap().get(id).getValuesMap().get("MSP").getValue_asU8();
+  return msp.FabricMSPConfig.deserializeBinary(msp.MSPConfig.deserializeBinary(value).getConfig_asU8()).getRevocationListList_asU8().length;
+}
+
 async function main() {
   const started = Date.now();
+  // A copy of the key of someone North removes early on, kept to try on a workspace made much later.
+  let robCopy = null;
   for (const company of all) {
     console.log(`Launching ${company.name} (${company.id}) in ${company.dir}`);
     company.launch();
@@ -101,6 +164,9 @@ async function main() {
     check("their own card is recognised as their own", (await nora.post("/api/admin/cards/check", { text: noraView.card.text })).data?.known === "self");
     const junk = await nora.post("/api/admin/cards/check", { text: "hello" });
     check("something that is not a card is refused in plain words", junk.status === 400 && junk.message.includes("fabric-chat-card:"), junk.message);
+    // Every part is there, but the orderer's certificate was not signed under the card's root certificate.
+    const lopsided = await nora.post("/api/admin/cards/check", { text: wrap("fabric-chat-card:", { ...unwrap(samView.card.text), ordererTls: unwrap(noraView.card.text).ordererTls }) });
+    check("a card that does not add up is refused as soon as it is pasted, and says why", lopsided.status === 409 && lopsided.message.includes("does not add up"), `${lopsided.status} ${lopsided.message}`);
   }
 
   section("Two companies share a workspace");
@@ -262,7 +328,235 @@ async function main() {
     check("and people carry on talking", said.status === 200, `${said.status} ${said.message}`);
   }
 
+  const companiesOf = async (browser, channel) => (await browser.get("/api/admin/companies")).data?.workspaces.find((w) => w.channel === channel);
+  const proposalsAt = (channel) => `/api/admin/workspaces/${channel}/proposals`;
+
+  section("A company joins a workspace that already exists");
+  {
+    const rules = await companiesOf(nora, pair);
+    check("the workspace runs rules 2, which can change who is on it", rules?.rules === 2 && rules.move === null, JSON.stringify({ rules: rules?.rules, move: rules?.move }));
+    check("a member cannot propose anything", (await ned.post(proposalsAt(pair), { kind: "add", text: taraView.card.text })).status === 403);
+    const proposed = await nora.post(proposalsAt(pair), { kind: "add", text: taraView.card.text });
+    const first = proposed.data?.proposal;
+    check("North proposes adding Third Coast, with its card", proposed.status === 200 && first.status === "open" && first.company.id === "third.example" && first.approvals.length === 1 && first.approvals[0].id === "north.example" && first.needed === 2 && proposed.data.submitted === false, `${proposed.status} ${proposed.code} ${proposed.message} ${JSON.stringify(first ?? {})}`);
+    const twice = await sam.post(proposalsAt(pair), { kind: "add", text: taraView.card.text });
+    check("one proposal about a company at a time", twice.status === 409 && twice.code === "ALREADY_PROPOSED", `${twice.status} ${twice.code}`);
+    check("Third Coast still cannot tell the workspace exists", (await tara.get(proposalsAt(pair))).status === 404);
+    const seen = (await sam.get(proposalsAt(pair))).data?.proposals.find((p) => p.id === first?.id);
+    check("South sees the proposal in its own app, with the fingerprint of Third Coast's card", seen?.status === "open" && seen.mine === false && seen.company.fingerprint === taraView.card.fingerprint && seen.by === "nora@north.example", JSON.stringify(seen ?? {}));
+    check("until South agrees, nothing has changed", (await companiesOf(nora, pair))?.members.length === 2);
+
+    const agreed = await sam.post(`${proposalsAt(pair)}/${first?.id}/approve`);
+    check("South agrees: its node checks the change, signs it, and hands it to the orderers", agreed.status === 200 && agreed.data.submitted === true && agreed.data.proposal.status === "done" && agreed.data.proposal.approvals.length === 2, `${agreed.status} ${agreed.code} ${agreed.message}`);
+    const listed = Math.max(await until(async () => (await companiesOf(nora, pair))?.members.length === 3), await until(async () => (await companiesOf(sam, pair))?.members.length === 3));
+    check(`both companies' nodes read the new company from the workspace's rules (${listed} s)`, listed >= 0);
+
+    const fresh = await nora.get(`/api/admin/workspaces/${pair}/invitation`);
+    const opened = fresh.data ? unwrap(fresh.data.invitation) : {};
+    check("the invitation now carries the workspace's rules as they stand, and three cards", fresh.status === 200 && fresh.data.invitation !== invitation && opened.members?.length === 3 && typeof opened.config === "string" && opened.config.length > 1000, `${fresh.status} ${fresh.message}`);
+    const bent = { ...opened, members: opened.members?.map((m) => (m.id === "south.example" ? { ...m, peer: "peer.evil.example:7051" } : m)) };
+    const refused = await tara.post("/api/admin/invitations/accept", { text: wrap("fabric-chat-invitation:", bent) });
+    check("Third Coast's node refuses one whose cards do not match those rules", refused.status === 409 && refused.message.includes("do not say what the invitation's cards say"), `${refused.status} ${refused.message}`);
+    const looked = await tara.post("/api/admin/invitations/check", { text: fresh.data?.invitation ?? "" });
+    check("it sees who is in the real one before joining", looked.status === 200 && looked.data.members.length === 3 && looked.data.members.find((m) => m.self)?.id === "third.example", `${looked.status} ${looked.message}`);
+    const joined = await tara.post("/api/admin/invitations/accept", { text: fresh.data?.invitation ?? "" });
+    const seconds = await ready(tara, pair, 180);
+    check(`Third Coast accepts and its node catches up with the whole workspace (${seconds} s)`, joined.status === 200 && seconds >= 0, `${joined.status} ${joined.message}`);
+    await shown(tara, pair, 120);
+    const history = await tara.get(`${at(pair, "public", "general")}/messages`);
+    check("its people read everything said in the open channels before it was added", history.status === 200 && history.data.messages.some((m) => m.text.startsWith("Hello South")) && history.data.messages.some((m) => m.text === "Still here after a restart."), `${history.status} ${history.message}`);
+    const inner = (await tara.get(`/api/w/${pair}/overview`)).data?.conversations.map((c) => c.name) ?? [];
+    check("but not what North kept to itself", !inner.includes("mill-floor"), inner.join());
+    const said = await eventually("a company just joined", () => tara.post(`${at(pair, "public", "general")}/messages`, { text: "Third Coast joined later." }), 90);
+    const heard = await until(async () => (await sam.get(`${at(pair, "public", "general")}/messages`)).data?.messages.some((m) => m.text === "Third Coast joined later."), 60);
+    check("and all three talk there", said.status === 200 && heard >= 0, `${said.status} ${said.code} ${said.message}`);
+    const net = (await nora.get("/api/network")).data;
+    check("North's people see three companies on it", net.workspaces.find((w) => w.channel === pair)?.orgs.join() === "north.example,south.example,third.example", JSON.stringify(net.workspaces.find((w) => w.channel === pair)?.orgs));
+  }
+
+  section("A removed person is refused by every company's node");
+  {
+    const added = await nora.post("/api/admin/people", { handle: "rob", name: "Rob Ek", title: "Temp", role: "member" });
+    const rob = new Browser(north.base);
+    await rob.post(`/api/invites/${tokenOf(added.data?.link ?? "http://x/?invite=none")}`, { password: "rob chose this one" });
+    await shown(rob, trio, 120);
+    const wrote = await rob.post(`${at(trio, "public", "general")}/messages`, { text: "Rob was here." });
+    const copy = copyOfKey(north, "rob");
+    robCopy = copy;
+    const before = writeWith(copy, south, trio, "Written with a copy of Rob's key, through South's node, while he is here.");
+    check("while he is at North, a copy of his key can write through another company's node", wrote.status === 200 && before.ok === true, `${wrote.status} ${wrote.message} ${before.said ?? ""}`);
+
+    const started = Date.now();
+    const removed = await nora.del("/api/admin/people/rob");
+    const took = ((Date.now() - started) / 1000).toFixed(1);
+    const held = removed.data?.revocations.workspaces ?? [];
+    check(`North removes him, and every workspace North is on is told (${took} s)`, removed.status === 200 && removed.data.unfinished === null && held.length === 3 && held.every((w) => w.refusing), `${removed.status} ${removed.message} ${removed.data?.unfinished ?? ""} ${JSON.stringify(held)}`);
+    check("each shared workspace's directory says he left", [pair, trio, "home"].every((channel) => removed.data?.person.removed?.marked.includes(channel)), JSON.stringify(removed.data?.person.removed));
+    const atSouth = writeWith(copy, south, trio, "Written with a copy of Rob's key, through South's node, after he was removed.");
+    const atThird = writeWith(copy, third, pair, "Written with a copy of Rob's key, through Third Coast's node, after he was removed.");
+    check("South's node now refuses the copy of his key", atSouth.ok === false && /revoked|access denied|creator|not valid/i.test(atSouth.said ?? ""), atSouth.said);
+    check("and so does Third Coast's, on the other workspace", atThird.ok === false && /revoked|access denied|creator|not valid/i.test(atThird.said ?? ""), atThird.said);
+    const entry = (await sam.get(`/api/w/${trio}/overview`)).data?.people.find((p) => p.id === "rob@north.example");
+    check("South's people see that he left, and can no longer add him to a conversation", !!entry?.leftAt && (await sam.post(`/api/w/${trio}/conversations`, { kind: "channel", name: "with-rob", topic: "", members: ["rob@north.example"] })).code === "CHAT_LEFT", JSON.stringify(entry ?? {}));
+    const texts = (await sam.get(`${at(trio, "public", "general")}/messages`)).data?.messages.map((m) => m.text) ?? [];
+    check("what he wrote stays", texts.includes("Rob was here.") && !texts.some((text) => text.includes("after he was removed")));
+    const carries = await eventually("after a change to the workspace's rules", () => nora.post(`${at(trio, "public", "general")}/messages`, { text: "Everyone else carries on." }));
+    check("and everyone else carries on", carries.status === 200, `${carries.status} ${carries.message}`);
+  }
+
+  section("A proposal is withdrawn");
+  {
+    const proposed = await sam.post(proposalsAt(trio), { kind: "remove", company: "third.example" });
+    const id = proposed.data?.proposal.id;
+    const notTheirs = await nora.post(`${proposalsAt(trio)}/${id}/withdraw`);
+    check("only the company that made a proposal can withdraw it", proposed.status === 200 && notTheirs.status === 403 && notTheirs.code === "CHAT_NOT_YOURS", `${proposed.status} ${proposed.message} ${notTheirs.status} ${notTheirs.code}`);
+    const withdrawn = await sam.post(`${proposalsAt(trio)}/${id}/withdraw`);
+    check("South withdraws its proposal to remove Third Coast", withdrawn.status === 200 && withdrawn.data.proposal.status === "withdrawn", `${withdrawn.status} ${withdrawn.code} ${withdrawn.message}`);
+    const late = await nora.post(`${proposalsAt(trio)}/${id}/approve`);
+    const seen = (await tara.get(proposalsAt(trio))).data?.proposals.find((p) => p.id === id);
+    check("nobody can agree to it afterwards, every company sees it as withdrawn, and nothing changed", late.status === 410 && late.code === "CLOSED" && seen?.status === "withdrawn" && (await companiesOf(nora, trio))?.members.length === 3, `${late.status} ${late.code} ${seen?.status}`);
+  }
+
+  section("A company leaves a workspace");
+  {
+    const proposed = await tara.post(proposalsAt(trio), { kind: "remove", company: "third.example" });
+    check("Third Coast proposes leaving the workspace of three", proposed.status === 200 && proposed.data.proposal.status === "open" && proposed.data.proposal.company.self === true && proposed.data.proposal.needed === 2, `${proposed.status} ${proposed.code} ${proposed.message}`);
+    const agreed = await nora.post(`${proposalsAt(trio)}/${proposed.data?.proposal.id}/approve`);
+    check("North agrees, which makes two of three, and it takes effect", agreed.status === 200 && agreed.data.submitted === true, `${agreed.status} ${agreed.code} ${agreed.message}`);
+    const gone = await until(async () => !(await tara.get("/api/me")).data?.workspaces.includes(trio), 150);
+    check(`the workspace disappears for Third Coast's people (${gone} s)`, gone >= 0 && (await tara.get(`/api/w/${trio}/overview`)).status === 404);
+    check("its administrator sees that the company left", (await companiesOf(tara, trio))?.status === "left", JSON.stringify(await companiesOf(tara, trio)));
+    const two = await until(async () => (await companiesOf(nora, trio))?.members.length === 2 && (await companiesOf(sam, trio))?.members.length === 2);
+    check(`North and South see two companies on it (${two} s)`, two >= 0);
+    const said = await eventually("a company just left", () => nora.post(`${at(trio, "public", "general")}/messages`, { text: "Two of us now." }), 90);
+    const endorsers = said.data?.receipt.endorsers.map((e) => e.msp).sort().join();
+    const heard = await until(async () => (await sam.get(`${at(trio, "public", "general")}/messages`)).data?.messages.some((m) => m.text === "Two of us now."), 60);
+    check("and carry on talking there, the two of them", said.status === 200 && endorsers === "north.example,south.example" && heard >= 0, `${said.status} ${said.code} ${endorsers}`);
+    check("Third Coast is still on the other workspace", (await tara.get("/api/me")).data?.workspaces.includes(pair));
+  }
+
+  section("The others remove a company");
+  {
+    const proposed = await sam.post(proposalsAt(pair), { kind: "remove", company: "third.example" });
+    const mine = (await tara.get(proposalsAt(pair))).data?.proposals.find((p) => p.id === proposed.data?.proposal.id);
+    check("South proposes removing Third Coast, which sees the proposal too", proposed.status === 200 && mine?.status === "open" && mine.company.self === true, `${proposed.status} ${proposed.code} ${proposed.message}`);
+    const agreed = await nora.post(`${proposalsAt(pair)}/${proposed.data?.proposal.id}/approve`);
+    check("North agrees, and two of three is enough without Third Coast's consent", agreed.status === 200 && agreed.data.submitted === true, `${agreed.status} ${agreed.code} ${agreed.message}`);
+    const gone = await until(async () => !(await tara.get("/api/me")).data?.workspaces.includes(pair), 150);
+    check(`the workspace disappears for Third Coast (${gone} s)`, gone >= 0);
+    const said = await eventually("a company was just removed", () => sam.post(`${at(pair, "public", "general")}/messages`, { text: "Back to two." }), 90);
+    check("and the two that remain carry on", said.status === 200, `${said.status} ${said.code} ${said.message}`);
+    check("Third Coast's own workspace is untouched", (await tara.post(`${at("home", "public", "general")}/messages`, { text: "Home is still here." })).status === 200);
+    // Its peer still holds a copy of both workspaces. Nothing may bring them back by itself.
+    await sleep(20000);
+    const stays = await Promise.all([trio, pair].map((channel) => companiesOf(tara, channel)));
+    check("some time later Third Coast is still off both workspaces", stays.every((w) => w?.status === "left") && (await tara.get("/api/me")).data?.workspaces.join() === "home", JSON.stringify(stays.map((w) => w?.status)));
+  }
+
+  section("A person is removed while another company's node is away");
+  {
+    // Both shared workspaces are down to North and South by now, so with South's node off neither can order a block.
+    const added = await nora.post("/api/admin/people", { handle: "ada", name: "Ada Berg", title: "Temp", role: "member" });
+    const ada = new Browser(north.base);
+    await ada.post(`/api/invites/${tokenOf(added.data?.link ?? "http://x/?invite=none")}`, { password: "ada chose this one" });
+    await shown(ada, pair, 120);
+    const wrote = await eventually("after a change to the workspace's rules", () => ada.post(`${at(pair, "public", "general")}/messages`, { text: "Ada was here." }), 60);
+    const copy = copyOfKey(north, "ada");
+    south.compose(["stop", "peer", "orderer"]);
+    await sleep(3000);
+
+    const started = Date.now();
+    const removed = await nora.del("/api/admin/people/ada");
+    const took = ((Date.now() - started) / 1000).toFixed(1);
+    const held = removed.data?.revocations.workspaces ?? [];
+    const behind = held.filter((w) => !w.refusing).map((w) => w.channel).sort().join();
+    check(
+      `North removes her all the same (${took} s), and is told that one step is still to do`,
+      wrote.status === 200 && removed.status === 200 && removed.data.person.state === "removed" && typeof removed.data.unfinished === "string" && removed.data.unfinished.length > 0,
+      `${wrote.status} ${removed.status} ${removed.message} ${JSON.stringify(removed.data?.unfinished ?? null)}`,
+    );
+    check("its own workspace is told at once, and the two shared ones are listed as still to be told", held.find((w) => w.channel === "home")?.refusing === true && behind === [pair, trio].sort().join(), JSON.stringify(held));
+    const signIn = await new Browser(north.base).post("/api/session", { handle: "ada", password: "ada chose this one" });
+    check("she is locked out at once: her session is over, and her password is refused", (await ada.get("/api/me")).status === 401 && signIn.status === 401, `${signIn.status} ${signIn.code}`);
+    const files = north.compose(["exec", "-T", "app", "ls", "/data/wallet/ada"]).trim().split(/\s+/).join(",");
+    check("her certificate is revoked at North's authority and her key destroyed, without waiting for anyone", removed.data?.person.removed?.revoked === true && files === "cert.pem", `${JSON.stringify(removed.data?.person.removed)} ${files}`);
+
+    south.compose(["start", "peer", "orderer"]);
+    const told = await until(async () => (await nora.get("/api/admin/people")).data?.revocations.workspaces.every((w) => w.refusing), 240);
+    check(`when the node returns, North's server finishes by itself: every workspace is told (${told} s)`, told >= 0, JSON.stringify((await nora.get("/api/admin/people")).data?.revocations));
+    const marked = await until(async () => {
+      const entry = (await nora.get("/api/admin/people")).data?.people.find((p) => p.handle === "ada");
+      return [pair, trio, "home"].every((channel) => entry?.removed?.marked.includes(channel));
+    }, 240);
+    check(`and each workspace's directory says she left (${marked} s)`, marked >= 0);
+    const atSouth = writeWith(copy, south, pair, "Written with a copy of Ada's key, through South's node, after she was removed.");
+    check("South's node refuses a copy of her key", atSouth.ok === false && /revoked|access denied|creator|not valid/i.test(atSouth.said ?? ""), atSouth.said);
+    const carries = await eventually("two companies, one node just started again", () => nora.post(`${at(pair, "public", "general")}/messages`, { text: "Everyone is told." }), 120);
+    const texts = (await sam.get(`${at(pair, "public", "general")}/messages`)).data?.messages.map((m) => m.text) ?? [];
+    check("what she wrote stays, nothing was written with her key, and the workspace carries on", carries.status === 200 && texts.includes("Ada was here.") && !texts.some((text) => text.includes("after she was removed")), `${carries.status} ${carries.code}`);
+  }
+
+  section("A company is taken back, and someone it removed in the meantime stays out");
+  {
+    const added = await tara.post("/api/admin/people", { handle: "tim", name: "Tim Ayers", title: "Temp", role: "member" });
+    const tim = new Browser(third.base);
+    await tim.post(`/api/invites/${tokenOf(added.data?.link ?? "http://x/?invite=none")}`, { password: "tim chose this one" });
+    const copy = copyOfKey(third, "tim");
+    const removed = await tara.del("/api/admin/people/tim");
+    check("Third Coast removes a person while it is on no shared workspace", removed.status === 200 && removed.data.unfinished === null && removed.data.person.removed?.revoked === true, `${removed.status} ${removed.message} ${removed.data?.unfinished ?? ""}`);
+    const card = (await tara.get("/api/admin/companies")).data.card.text;
+    check("its card now carries its list of revoked certificates", String(unwrap(card).revoked ?? "").includes("BEGIN X509 CRL") && !String(unwrap(taraView.card.text).revoked ?? "").includes("CRL"));
+    const forged = { ...unwrap(card), revoked: unwrap((await nora.get("/api/admin/companies")).data.card.text).revoked };
+    const bent = await sam.post(proposalsAt(pair), { kind: "add", text: wrap("fabric-chat-card:", forged) });
+    check("a card whose list was signed by another company's authority is refused", bent.status >= 400 && bent.message.includes("list of revoked certificates"), `${bent.status} ${bent.message}`);
+    // The same for a card whose orderer certificate was not signed under its root certificate, sent past the page.
+    const northCard = unwrap((await nora.get("/api/admin/companies")).data.card.text);
+    const broken = await sam.post("/api/admin/workspaces", { name: "With a broken card", cards: [wrap("fabric-chat-card:", { ...unwrap(card), ordererTls: northCard.ordererTls })] });
+    const still = await sam.get(`/api/admin/workspaces/${pair}/invitation`);
+    check("so is a card that does not add up, and neither attempt costs South's node the cards it holds", broken.status >= 400 && broken.message.includes("does not add up") && still.status === 200, `${broken.status} ${broken.message} | ${still.status} ${still.message}`);
+
+    const proposed = await sam.post(proposalsAt(pair), { kind: "add", text: card });
+    const agreed = await nora.post(`${proposalsAt(pair)}/${proposed.data?.proposal.id}/approve`);
+    const three = await until(async () => (await companiesOf(nora, pair))?.members.length === 3);
+    check(`South and North take Third Coast back (${three} s)`, proposed.status === 200 && agreed.status === 200 && agreed.data.submitted === true && three >= 0, `${proposed.status} ${proposed.message} ${agreed.status} ${agreed.message}`);
+    // Third Coast has not accepted yet. Its node is not on the workspace and cannot have told it anything.
+    const early = writeWith(copy, south, pair, "", "Join");
+    check("before Third Coast has even accepted, South's node refuses the person it removed", early.ok === false && /revoked|access denied|creator|not valid/i.test(early.said ?? ""), early.said ?? "the copy of the key was accepted");
+
+    const fresh = await nora.get(`/api/admin/workspaces/${pair}/invitation`);
+    const looked = await tara.post("/api/admin/invitations/check", { text: fresh.data?.invitation ?? "" });
+    check("Third Coast's node does not take itself to be on the workspace still", looked.status === 200 && looked.data.joined === false, `${looked.status} ${looked.message} joined: ${looked.data?.joined}`);
+    const joined = await tara.post("/api/admin/invitations/accept", { text: fresh.data?.invitation ?? "" });
+    const seconds = await ready(tara, pair, 300);
+    check(`it accepts, and its node reads on from where it stopped (${seconds} s)`, joined.status === 200 && seconds >= 0, `${joined.status} ${joined.message}`);
+    await shown(tara, pair, 120);
+    const texts = (await tara.get(`${at(pair, "public", "general")}/messages`)).data?.messages.map((m) => m.text) ?? [];
+    check("its people read what was said while it was away", texts.includes("Back to two.") && texts.includes("Everyone is told."), texts.slice(-3).join(" | "));
+    const said = await eventually("a company just joined again", () => tara.post(`${at(pair, "public", "general")}/messages`, { text: "Third Coast is back." }), 120);
+    const heard = await until(async () => (await sam.get(`${at(pair, "public", "general")}/messages`)).data?.messages.some((m) => m.text === "Third Coast is back."), 60);
+    check("and are heard by the others", said.status === 200 && heard >= 0, `${said.status} ${said.code} ${said.message}`);
+  }
+
+  section("A workspace made after a removal refuses the removed person from its first block");
+  {
+    const northCard = (await nora.get("/api/admin/companies")).data.card.text;
+    const made = await sam.post("/api/admin/workspaces", { name: "Made later", cards: [northCard] });
+    const later = made.data?.channel;
+    const first = made.data ? unwrap(made.data.invitation) : {};
+    check("its first block already holds North's list of revoked certificates, and none for South, which has revoked nobody", made.status === 200 && listsIn(first.block, "north.example") === 1 && listsIn(first.block, "south.example") === 0, `${made.status} ${made.message}`);
+    const joined = await nora.post("/api/admin/invitations/accept", { text: made.data?.invitation ?? "" });
+    const seconds = Math.max(await ready(nora, later, 180), await ready(sam, later, 180));
+    check(`North accepts, and the workspace is ready at both (${seconds} s)`, joined.status === 200 && seconds >= 0, `${joined.status} ${joined.message}`);
+    const late = writeWith(robCopy, south, later, "", "Join");
+    check("a copy of the key of someone North removed long before cannot even join its directory", late.ok === false && /revoked|access denied|creator|not valid/i.test(late.said ?? ""), late.said ?? "the copy of the key was accepted");
+    await shown(nora, later, 120);
+    const made2 = await eventually("a workspace just became ready", () => nora.post(`/api/w/${later}/conversations`, { kind: "channel", name: "general", topic: "Both", members: [], open: true }), 60);
+    const said = await eventually("a workspace just became ready", () => nora.post(`${at(later, "public", "general")}/messages`, { text: "A workspace made later." }), 60);
+    check("and North's people talk there", made2.status === 200 && said.status === 200, `${made2.status} ${made2.message} ${said.status} ${said.message}`);
+  }
+
   console.log(`\n${checks.passed} checks passed, ${failed.length} failed. The whole run took ${Math.round((Date.now() - started) / 1000)} s.`);
+  if (engineNote()) console.log(engineNote());
   for (const name of failed) console.log(`  failed: ${name}`);
   console.log(secondTries.length ? `Asked a second time, after the check itself stopped or started a node:\n${secondTries.map((line) => `  ${line}`).join("\n")}` : "Nothing had to be asked a second time, not even after a node was stopped or started.");
 }
@@ -273,7 +567,10 @@ try {
 } catch (err) {
   problem = err;
   console.error(`\nThe check stopped: ${err instanceof Error ? err.message : err}`);
-  for (const company of all) console.error(`--- ${company.name}: agent\n${company.compose(["logs", "--no-log-prefix", "--tail", "12", "agent"], { allowFailure: true })}`);
+  for (const company of all) {
+    console.error(`--- ${company.name}: agent\n${company.compose(["logs", "--no-log-prefix", "--tail", "12", "agent"], { allowFailure: true })}`);
+    console.error(`--- ${company.name}: app\n${company.compose(["logs", "--no-log-prefix", "--tail", "12", "app"], { allowFailure: true })}`);
+  }
 }
 if (keep) {
   console.log(`\nLeft running: ${all.map((c) => `${c.name} at ${c.base} (${c.dir})`).join(", ")}.`);

@@ -49,6 +49,12 @@ function gatewayOf(identity: Identity): Gateway {
   return gateway;
 }
 
+/** Closes the connection that signs as one person, when they are removed. */
+export function forget(identityId: string): void {
+  gateways.get(identityId)?.close();
+  gateways.delete(identityId);
+}
+
 export function channelOf(identity: Identity, channel: string): Network {
   return gatewayOf(identity).getNetwork(channel);
 }
@@ -62,6 +68,8 @@ const statusOf: Record<string, number> = {
   CHAT_BAD_SCOPE: 400,
   CHAT_NO_IDENTITY: 401,
   CHAT_NOT_JOINED: 403,
+  CHAT_LEFT: 403,
+  CHAT_NOT_YOURS: 403,
   CHAT_NOT_MEMBER: 403,
   CHAT_NOT_AUTHOR: 403,
   CHAT_WRONG_SCOPE: 403,
@@ -170,9 +178,11 @@ const validationName = (code: number) => Object.entries(StatusCode).find(([, val
 
 /**
  * Two transactions that read the same record and land in the same block cannot both win: the
- * second is marked MVCC_READ_CONFLICT and changes nothing. The cure is to run it again.
+ * second is marked MVCC_READ_CONFLICT and changes nothing. The cure is to run it again. The same
+ * goes for a transaction that was endorsed under a workspace's old rules and reached its block
+ * just after the workspace moved to newer ones (EXPIRED_CHAINCODE).
  */
-const retryable = new Set(["MVCC_READ_CONFLICT", "PHANTOM_READ_CONFLICT"]);
+const retryable = new Set(["MVCC_READ_CONFLICT", "PHANTOM_READ_CONFLICT", "EXPIRED_CHAINCODE"]);
 
 /**
  * An endorsed transaction that the orderers did not take is offered to them again, unchanged, for

@@ -18,7 +18,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { checker, root, sleep, tokenOf, version } from "./lib.mjs";
+import { askedAgain, checker, engineNote, engineSlipped, images, root, sleep, tokenOf, version } from "./lib.mjs";
 import { REGISTRY, REGISTRY_HERE, Rig, Visitor, run } from "./rig.mjs";
 
 const keep = process.argv.includes("--keep");
@@ -70,7 +70,13 @@ async function main() {
   rig.start();
   const issuingRoot = await rig.issuingRoot();
   // Publishing a release: the same command that would send it to a public registry.
-  const sent = spawnSync("node", [path.join(root, "scripts", "images.mjs"), "--push", `${REGISTRY_HERE}/fabric-chat`], { encoding: "utf8", cwd: root });
+  let sent;
+  for (let attempt = 1; ; attempt++) {
+    sent = spawnSync("node", [path.join(root, "scripts", "images.mjs"), "--push", `${REGISTRY_HERE}/fabric-chat`], { encoding: "utf8", cwd: root });
+    // Building and sending are safe to do again, and are when Docker's own engine slips: see lib.mjs.
+    if (sent.status === 0 || attempt === 4 || !engineSlipped(`${sent.stderr}${sent.stdout}`)) break;
+    askedAgain.push("npm run images -- --push");
+  }
   check("npm run images -- --push sends the release to a registry", sent.status === 0 && sent.stdout.includes("Sent."), (sent.stderr || sent.stdout).trim().split("\n").slice(-3).join(" "));
   await Promise.all(rig.servers.map((server) => rig.startServer(server.name)));
   console.log(`  Two empty servers, a name server, a registry and a certificate authority are up after ${Math.round((Date.now() - started) / 1000)} s.`);
@@ -86,8 +92,8 @@ async function main() {
     const seconds = Math.round((Date.now() - launched) / 1000);
     links[name] = linkIn(up);
     check(`${people[name].company}: ./chat up launches it from two files and a company.json (${seconds} s)`, up.includes(`${people[name].company} (${id}) is up.`), up.trim().split("\n").slice(-6).join(" | "));
-    const images = rig.on(name, "docker image ls --format '{{.Repository}}:{{.Tag}}'");
-    check("  the three images came from the registry", !before.includes("fabric-chat") && ["app", "ctl", "chaincode"].every((part) => images.includes(`${REGISTRY}/fabric-chat-${part}:${version}`)) && up.includes(`Getting ${REGISTRY}/fabric-chat-ctl:${version}`), images.split("\n").filter((l) => l.includes("fabric-chat")).join(" "));
+    const pulled = rig.on(name, "docker image ls --format '{{.Repository}}:{{.Tag}}'");
+    check("  the three images came from the registry", !before.includes("fabric-chat") && ["app", "ctl", "chaincode"].every((part) => pulled.includes(`${REGISTRY}/fabric-chat-${part}:${version}`)) && up.includes(`Getting ${REGISTRY}/fabric-chat-ctl:${version}`), images.split("\n").filter((l) => l.includes("fabric-chat")).join(" "));
     check("  the chat's address and the first administrator's link are https, at the company's own name", up.includes(`Chat:  https://chat.${id}`) && links[name].startsWith(`https://chat.${id}/?invite=`), links[name] || "no link");
 
     // A browser here trusts the authority's root, as a real one trusts Let's Encrypt's.
@@ -132,7 +138,7 @@ async function main() {
   // Somebody else's certificates under Dune's addresses: each certificate is real and the card
   // adds up, but Dune's own authority issued none of it.
   const forged = JSON.parse(
-    run(["run", "--rm", "--entrypoint", "sh", `fabric-chat-ctl:${version}`, "-c", [
+    run(["run", "--rm", "--entrypoint", "sh", `${images}-ctl:${version}`, "-c", [
       "cd /tmp",
       'printf "[req]\\ndistinguished_name=dn\\nx509_extensions=v3\\nprompt=no\\n[dn]\\nO=dune.example\\nCN=ca.dune.example\\n[v3]\\nbasicConstraints=critical,CA:TRUE\\nkeyUsage=critical,digitalSignature,keyCertSign\\n" >root.cnf',
       "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout root.key -out root.pem -days 30 -config root.cnf 2>/dev/null",
@@ -300,6 +306,7 @@ async function main() {
   check("and both servers hold the same ledger again", !!heights.aster && heights.aster === heights.dune, JSON.stringify(heights));
 
   console.log(`\n${checks.passed} checks passed, ${failed.length} failed. The whole run took ${Math.round((Date.now() - started) / 1000)} s.`);
+  if (engineNote()) console.log(engineNote());
   for (const name of failed) console.log(`  failed: ${name}`);
 }
 

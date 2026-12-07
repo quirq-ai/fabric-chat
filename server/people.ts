@@ -8,7 +8,7 @@ import { X509Certificate, createPrivateKey, type KeyObject } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { listAccounts } from "./accounts";
+import { currentAccounts } from "./accounts";
 import { ChatError, file, mode, network, orgByCode, owned, type OrgConfig } from "./config";
 import { openIdentity } from "./wallet";
 
@@ -51,6 +51,11 @@ export function identityOf(userId: string): Identity {
   return load(userId, match[1], org, certFile, keyFile);
 }
 
+/** Drops a person's key from memory, when they are removed. */
+export function forgetIdentity(userId: string): void {
+  cache.delete(userId);
+}
+
 /**
  * The identity a company's app server uses for its own work: following new blocks and checking
  * what its peer holds. It is not a person and never posts.
@@ -74,7 +79,7 @@ const display = (handle: string) => handle.charAt(0).toUpperCase() + handle.slic
 export function people(): Person[] {
   if (mode === "company") {
     const org = network().orgs[0];
-    return listAccounts().map((a) => ({ id: `${a.handle}@${org.msp}`, handle: a.handle, org: org.code, name: a.name, title: a.title }));
+    return currentAccounts().map((a) => ({ id: `${a.handle}@${org.msp}`, handle: a.handle, org: org.code, name: a.name, title: a.title }));
   }
   return network().orgs.flatMap((org) => {
     const wallet = file(org.wallet);

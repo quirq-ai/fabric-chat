@@ -4,7 +4,7 @@
 #   ./chat up              start everything. The first run also makes the company's keys and its home workspace
 #   ./chat status          what is running, what is open to the outside, and how many blocks the ledger holds
 #   ./chat admin-link      a new one-time link for an administrator who cannot sign in
-#   ./chat logs [part]     the logs of one part: app, agent, proxy, peer, orderer, ca, couchdb or chaincode
+#   ./chat logs [part]     the logs of one part: app, agent, proxy, peer, orderer, ca, couchdb, chaincode or rules2
 #   ./chat restart         restart the chat app, for example after changing the company's name. People stay signed in
 #   ./chat backup          copy everything this company has into one locked file in backups/. The chat pauses for a minute
 #   ./chat restore <file>  bring a backup back on an empty server
@@ -19,7 +19,9 @@ export MSYS_NO_PATHCONV=1
 export MSYS2_ARG_CONV_EXCL='*'
 
 # This script and compose.yaml belong to a release, like the images. The images say which they need.
-TEMPLATE=3
+TEMPLATE=4
+# The release these two files came with. They cannot run a release older than that.
+CAME_WITH=0.4.0
 
 stop() {
   echo "$*" >&2
@@ -40,6 +42,17 @@ started() {
   sed -n "s/^$1=//p" .env | tr -d '\r' | head -n 1
 }
 
+# older_than <a> <b>: whether release a comes before release b. Compares their first three numbers.
+older_than() {
+  for part in 1 2 3; do
+    one="$(printf '%s' "$1" | cut -d. -f"$part" | sed 's/[^0-9].*//')"
+    other="$(printf '%s' "$2" | cut -d. -f"$part" | sed 's/[^0-9].*//')"
+    if [ "${one:-0}" -lt "${other:-0}" ]; then return 0; fi
+    if [ "${one:-0}" -gt "${other:-0}" ]; then return 1; fi
+  done
+  return 1
+}
+
 need_image() {
   docker image inspect "$1" >/dev/null 2>&1 && return 0
   echo "Getting $1"
@@ -54,6 +67,10 @@ settings() {
   IMAGES="$(field images)"
   [ -n "$RELEASE" ] || stop 'company.json: "release" is missing. It is the version to run, on a line of its own, for example "release": "0.3.0".'
   [ -n "$IMAGES" ] || IMAGES="fabric-chat"
+  if older_than "$RELEASE" "$CAME_WITH"; then
+    stop "company.json: \"release\" is \"$RELEASE\", which is older than the files in this folder: they came with release $CAME_WITH.
+Set \"release\" to $CAME_WITH, or put back the \"chat\" and \"compose.yaml\" of release $RELEASE."
+  fi
   need_image "$IMAGES-ctl:$RELEASE"
   if ! docker run --rm -i -e "CHAT_TEMPLATE=$TEMPLATE" "$IMAGES-ctl:$RELEASE" env <company.json >.env.new; then
     rm -f .env.new
@@ -142,7 +159,7 @@ The \"prepare\" step did not finish, so the server was not started. What it said
   fi
   quiet docker compose up -d --no-deps ca couchdb || stop "The certificate authority or the state database did not start."
   step init
-  quiet docker compose up -d --no-deps peer orderer chaincode || stop "The peer, the orderer or the chaincode did not start. If the message above names a port, another program on this server is using 7051, 7050 or 7055, which \"node.address\" in company.json opens."
+  quiet docker compose up -d --no-deps peer orderer chaincode rules2 || stop "The peer, the orderer or the chaincode did not start. If the message above names a port, another program on this server is using 7051, 7050 or 7055, which \"node.address\" in company.json opens."
   step setup
   quiet docker compose up -d --no-deps agent app || stop "The chat app did not start. If the message above names a port, another program is using it: change \"listen.port\" in company.json."
   if [ "$(started CHAT_HTTPS)" = off ]; then

@@ -17,5 +17,5 @@
     "port": 8080
   },
   "images": "ghcr.io/quirq-ai/fabric-chat",
-  "release": "0.3.0"
+  "release": "0.4.0"
 }

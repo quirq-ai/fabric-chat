@@ -688,6 +688,42 @@ button.tiny {
   background: var(--warn-bg);
 }
 
+.primary.danger {
+  background: var(--bad);
+  border-color: var(--bad);
+}
+.remove-box {
+  border-color: var(--bad);
+  background: var(--bad-bg);
+}
+.remove-box ul.plain {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  font-size: 13.5px;
+  color: var(--ink-2);
+}
+.members-head {
+  margin: 18px 0 0;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink-3);
+}
+.member-rows.gone b {
+  color: var(--ink-2);
+  font-weight: 550;
+}
+
+.changes {
+  display: grid;
+  gap: 8px;
+  margin-top: 6px;
+}
+.changes .proposal {
+  margin: 0;
+}
+
 /* Other companies: cards, shared workspaces, invitations */
 .sharing section {
   display: grid;

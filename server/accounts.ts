@@ -19,8 +19,20 @@ export interface Account {
   name: string;
   title: string;
   role: Role;
-  /** invited: has a certificate, but has not chosen a password yet. */
-  state: "invited" | "active";
+  /** invited: has a certificate, but has not chosen a password yet. removed: an administrator removed them. */
+  state: "invited" | "active" | "removed";
+  /**
+   * Set when an administrator removed the person. The account itself is kept, so that the handle
+   * is never given to somebody else: what they wrote stays theirs.
+   */
+  removed?: {
+    at: string;
+    by: string;
+    /** The company's certificate authority has revoked their certificate. */
+    revoked: boolean;
+    /** The workspaces whose directory says they have left. */
+    marked: string[];
+  };
   password?: { salt: string; hash: string; n: number; r: number; p: number };
   /** A one-time link to choose a password: a first invitation, or a reset. */
   invite?: { hash: string; expires: string };
@@ -113,8 +125,48 @@ export function listAccounts(): Account[] {
   return [...all()];
 }
 
+/** Everyone who has not been removed. */
+export function currentAccounts(): Account[] {
+  return all().filter((a) => a.state !== "removed");
+}
+
 export function accountOf(handle: string): Account | null {
   return all().find((a) => a.handle === handle) ?? null;
+}
+
+/** The account of someone who is still here. Refuses a handle nobody has, and one whose owner was removed. */
+function present(handle: string): Account {
+  const account = accountOf(handle);
+  if (!account) throw new ChatError(404, "NO_SUCH_PERSON", `There is nobody called ${handle}.`);
+  if (account.state === "removed") throw new ChatError(410, "REMOVED", `${account.name} was removed and cannot come back under that handle.`);
+  return account;
+}
+
+/**
+ * Closes a person's account for good: no password, no link, no session. The caller then has their
+ * certificate revoked and their key destroyed. Refuses to remove the only administrator.
+ */
+export function removeAccount(handle: string, by: string): Account {
+  const account = present(handle);
+  if (account.role === "admin" && currentAccounts().filter((a) => a.role === "admin").length === 1) {
+    throw new ChatError(409, "LAST_ADMIN", "This is the only administrator. Make someone else an administrator first.");
+  }
+  account.state = "removed";
+  account.removed = { at: new Date().toISOString(), by, revoked: false, marked: [] };
+  delete account.password;
+  delete account.invite;
+  saveAccounts();
+  closeSessionsOf(handle);
+  return account;
+}
+
+/** Notes how far the removal of a person has got. */
+export function noteRemoval(handle: string, done: { revoked?: boolean; marked?: string }): void {
+  const account = accountOf(handle);
+  if (!account?.removed) return;
+  if (done.revoked) account.removed.revoked = true;
+  if (done.marked && !account.removed.marked.includes(done.marked)) account.removed.marked.push(done.marked);
+  saveAccounts();
 }
 
 /** Checks a handle someone typed for a new person, and returns it in the form it is kept in. */
@@ -125,8 +177,15 @@ export function checkHandle(value: unknown): string {
   return handle;
 }
 
+/** Refuses a handle that is in use, or was: a handle is one person's for good. */
+export function checkFree(handle: string): void {
+  const before = accountOf(handle);
+  if (before?.state === "removed") throw new ChatError(409, "HANDLE_TAKEN", `The handle ${handle} belonged to someone who was removed. Choose another: a handle is never used twice.`);
+  if (before) throw new ChatError(409, "HANDLE_TAKEN", `There is already someone called ${handle}.`);
+}
+
 export function addAccount(input: { handle: string; name: string; title: string; role: Role; createdBy: string }): Account {
-  if (accountOf(input.handle)) throw new ChatError(409, "HANDLE_TAKEN", `There is already someone called ${input.handle}.`);
+  checkFree(input.handle);
   const account: Account = { ...input, state: "invited", joined: [], createdAt: new Date().toISOString() };
   all().push(account);
   saveAccounts();
@@ -141,9 +200,8 @@ export function noteJoined(handle: string, channel: string): void {
 }
 
 export function setRole(handle: string, role: Role): Account {
-  const account = accountOf(handle);
-  if (!account) throw new ChatError(404, "NO_SUCH_PERSON", `There is nobody called ${handle}.`);
-  if (account.role === "admin" && role !== "admin" && all().filter((a) => a.role === "admin").length === 1) {
+  const account = present(handle);
+  if (account.role === "admin" && role !== "admin" && currentAccounts().filter((a) => a.role === "admin").length === 1) {
     throw new ChatError(409, "LAST_ADMIN", "This is the only administrator. Make someone else an administrator first.");
   }
   account.role = role;
@@ -188,8 +246,7 @@ export function freeHandle(email: string): string {
  * for a first invitation and for a reset alike. The token itself is returned once and not kept.
  */
 export function newInvite(handle: string): { token: string; expires: string } {
-  const account = accountOf(handle);
-  if (!account) throw new ChatError(404, "NO_SUCH_PERSON", `There is nobody called ${handle}.`);
+  const account = present(handle);
   const made = token();
   account.invite = { hash: sha256(made), expires: later(INVITE_DAYS) };
   saveAccounts();

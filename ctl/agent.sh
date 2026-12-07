@@ -3,8 +3,11 @@
 #
 # The chat app is what people's browsers reach, so it is kept away from that key. When an
 # administrator shares a workspace with another company, the app leaves a request in a folder the
-# two share, and the agent answers it. The agent knows five requests and refuses anything else:
+# two share, and the agent answers it. The agent knows these requests and refuses anything else:
 #
+#   revocations hand every workspace the list of certificates this company has revoked
+#   propose     write down and sign the change that adds a company to a workspace, or removes one
+#   sign        check another company's proposal of such a change, and sign it
 #   create      start a workspace with the companies whose cards are given, and return the invitation
 #   reach       try the peer and the orderer on a card, and say whether this server can reach them
 #   inspect     check an invitation and say who is in it and whether their nodes can be reached, without joining
@@ -23,12 +26,13 @@ mkdir -p "$DESK/requests" "$DESK/results"
 rm -f "$DESK"/requests/* "$DESK"/results/*
 chown 1000:1000 "$DESK" "$DESK/requests" "$DESK/results"
 chmod 770 "$DESK" "$DESK/requests" "$DESK/results"
+note_home_rules
 publish_state
 echo "the node agent of $COMPANY_NAME is waiting for requests"
 
 # run <kind> <request file> <scratch folder>: does one request and prints its answer as JSON.
 run() {
-  local kind="$1" file="$2" work="$3" channel
+  local kind="$1" file="$2" work="$3" channel company whose
   case "$kind" in
     create)
       jq '.cards' "$file" >"$work/cards.json"
@@ -39,18 +43,43 @@ run() {
       check_invitation "$work/invitation.json" "$work/check" reach
       cat "$work/check/summary.json"
       ;;
+    card)
+      # Whether a pasted card adds up: its certificates under its root certificate, its addresses,
+      # and its list of revoked certificates if it carries one. Nothing is kept.
+      jq '.card' "$file" >"$work/card.json"
+      whose="$(lay_card "$work/card.json" "$work/cards")"
+      jq -cn --arg id "$whose" '{id: $id}'
+      ;;
     reach)
       jq '.card' "$file" >"$work/card.json"
-      reach "$work/cards" "$(lay_card "$work/card.json" "$work/cards")"
+      # Checked on a line of its own, so that a card that does not add up is refused in those words.
+      whose="$(lay_card "$work/card.json" "$work/cards")"
+      reach "$work/cards" "$whose"
       ;;
     accept)
       jq '.invitation' "$file" >"$work/invitation.json"
       workspace_accept "$work/invitation.json"
       ;;
+    revocations)
+      revocations
+      ;;
     invitation)
+      workspace_invitation "$(jq -r '.channel // empty | tostring' "$file")"
+      ;;
+    propose)
       channel="$(jq -r '.channel // empty | tostring' "$file")"
-      [[ "$channel" =~ ^ws-[0-9a-f]{10}$ ]] && [ -f "$WORKSPACES/$channel/invitation.json" ] || fail "This server holds no invitation for that workspace."
-      cat "$WORKSPACES/$channel/invitation.json"
+      if [ "$(jq -r '.change // empty | tostring' "$file")" = "add" ]; then
+        jq '.card' "$file" >"$work/card.json"
+        company_propose "$channel" add "$work/card.json"
+      else
+        company="$(jq -r '.company // empty | tostring' "$file")"
+        [[ "$company" =~ $HOST_RE ]] || fail "The request does not name a company."
+        company_propose "$channel" remove "$company"
+      fi
+      ;;
+    sign)
+      jq '.proposal' "$file" >"$work/proposal.json"
+      company_sign "$(jq -r '.channel // empty | tostring' "$file")" "$work/proposal.json"
       ;;
     *)
       fail "The node does not know that request."
@@ -103,6 +132,32 @@ while true; do
       (
         set -e
         workspace_settle "$(basename "$dir")"
+      )
+      set -e
+    done
+  fi
+  # Who is on each shared workspace is read from its rules: a company may have been added or
+  # removed by the others, or this company may have left.
+  if [ $((tick % 12)) -eq 6 ]; then
+    for dir in "$WORKSPACES"/*/; do
+      [ -f "$dir/workspace.json" ] || continue
+      set +e
+      (
+        set -e
+        workspace_members "$(basename "$dir")"
+      )
+      set -e
+    done
+  fi
+  # A workspace that was not reachable when a certificate was revoked, or that this company joined
+  # since, is handed the list of revoked certificates as soon as it can be.
+  if [ $((tick % 20)) -eq 10 ]; then
+    for dir in "$WORKSPACES"/*/; do
+      [ -f "$dir/workspace.json" ] || continue
+      set +e
+      (
+        set -e
+        apply_crl "$(basename "$dir")"
       )
       set -e
     done

@@ -188,25 +188,30 @@ EOF
   echo "first block made for the home workspace (channel \"$CHANNEL\")"
 fi
 
-# 5. The chaincode package. The chat's rules run as a service in their own container, so the
-#    package the peer installs holds no code: only where to reach that container.
+# 5. The chaincode packages, one for each set of rules this release runs. The chat's rules run as
+#    a service in a container of their own, so the package the peer installs holds no code: only
+#    where to reach that container. A server that ran an earlier release has the older one already.
 mkdir -p "$NODE/chaincode"
-label="${CC_NAME}_${CC_VERSION}"
-if [ ! -f "$NODE/chaincode/package.id" ]; then
-  build="$(mktemp -d)"
-  printf '{"address":"chaincode:9999","dial_timeout":"10s","tls_required":false}\n' >"$build/connection.json"
-  printf '{"type":"ccaas","label":"%s"}\n' "$label" >"$build/metadata.json"
-  # Fixed dates and owners, so the same inputs always give the same package ID.
-  pack() { tar --sort=name --mtime='2026-01-01 00:00:00Z' --owner=0 --group=0 --numeric-owner -cf - -C "$build" "$@" | gzip -n; }
-  pack connection.json >"$build/code.tar.gz"
-  pack metadata.json code.tar.gz >"$NODE/chaincode/$label.tar.gz"
-  rm -rf "$build"
-  FABRIC_CFG_PATH=/etc/hyperledger/fabric peer lifecycle chaincode calculatepackageid "$NODE/chaincode/$label.tar.gz" >"$NODE/chaincode/package.id"
-  echo "chaincode package made: $(cat "$NODE/chaincode/package.id")"
-fi
-cp "$NODE/chaincode/package.id" "$RULES/package.id"
 chmod 755 "$RULES"
-chmod 644 "$RULES/package.id"
+for number in $(seq "$RULES_OLDEST" "$RULES_NEWEST"); do
+  label="$(rules_label "$number")"
+  id_file="$(rules_id_file "$number")"
+  if [ ! -f "$id_file" ]; then
+    build="$(mktemp -d)"
+    printf '{"address":"%s","dial_timeout":"10s","tls_required":false}\n' "$(rules_address "$number")" >"$build/connection.json"
+    printf '{"type":"ccaas","label":"%s"}\n' "$label" >"$build/metadata.json"
+    # Fixed dates and owners, so the same inputs always give the same package ID.
+    pack() { tar --sort=name --mtime='2026-01-01 00:00:00Z' --owner=0 --group=0 --numeric-owner -cf - -C "$build" "$@" | gzip -n; }
+    pack connection.json >"$build/code.tar.gz"
+    pack metadata.json code.tar.gz >"$NODE/chaincode/$label.tar.gz"
+    rm -rf "$build"
+    FABRIC_CFG_PATH=/etc/hyperledger/fabric peer lifecycle chaincode calculatepackageid "$NODE/chaincode/$label.tar.gz" >"$id_file"
+    echo "chaincode package made for rules $number: $(cat "$id_file")"
+  fi
+  # Each chaincode container reads the ID it answers to from here.
+  cp "$id_file" "$RULES/$(basename "$id_file")"
+  chmod 644 "$RULES/$(basename "$id_file")"
+done
 
 # 6. The facts the chat app starts from. The name and colour may change between runs; the rest may not.
 jq -n \
@@ -214,7 +219,8 @@ jq -n \
   --arg chat "$CHAT_HOST" --arg peer "$PEER_HOST" --arg orderer "$ORDERER_HOST" \
   --arg handle "$ADMIN_HANDLE" --arg admin "$ADMIN_NAME" --arg title "$ADMIN_TITLE" \
   --arg address "$LISTEN_ADDRESS" --arg port "$LISTEN_PORT" --arg https "$HTTPS" --arg origin "$CHAT_ORIGIN" --arg release "${RELEASE:-dev}" --arg fabric "$FABRIC_VERSION" \
-  --arg ca "https://$CA_URL" --arg cc "$CC_NAME" --arg version "$CC_VERSION" --arg sequence "$CC_SEQUENCE" \
+  --arg ca "https://$CA_URL" --arg cc "$CC_NAME" --arg version "$(rules_version "$RULES_NEWEST")" --arg sequence 1 \
+  --argjson oldest "$RULES_OLDEST" --argjson newest "$RULES_NEWEST" \
   '{
     company: {id: $id, name: $name, color: $color},
     hosts: {chat: $chat, peer: $peer, orderer: $orderer},
@@ -226,21 +232,21 @@ jq -n \
     fabric: $fabric,
     ca: {url: $ca, name: ("ca." + $id)},
     consensus: {type: "etcdraft", batchTimeout: "1s", maxMessageCount: 50},
-    chaincode: {name: $cc, version: $version, sequence: ($sequence | tonumber)}
+    chaincode: {name: $cc, version: $version, sequence: ($sequence | tonumber)},
+    rules: {oldest: $oldest, newest: $newest}
   }' >"$APP/node.json.new"
 mv "$APP/node.json.new" "$APP/node.json"
 
 # 7. The company's card: its public face, for other companies. Nothing in it is secret.
 source "$(dirname "$0")/workspaces.sh"
-own_card >"$NODE/card.json"
-cp "$NODE/card.json" "$APP/card.json"
-keep_card "$NODE/card.json" >/dev/null
+write_own_card
 
 # 8. The list of workspaces this company is on. It starts with one: its own.
 mkdir -p "$WORKSPACES/$CHANNEL"
 jq -n --arg channel "$CHANNEL" --arg name "$COMPANY_NAME" --arg id "$COMPANY_ID" \
   '{channel: $channel, name: $name, members: [$id], createdBy: $id, createdAt: "", home: true}' >"$WORKSPACES/$CHANNEL/workspace.json"
-echo '{"status":"ready","approvals":{}}' >"$WORKSPACES/$CHANNEL/status.json"
+# ctl setup notes which rules the home workspace runs, once they are in force.
+[ -f "$WORKSPACES/$CHANNEL/status.json" ] || echo '{"status":"ready","approvals":{},"rules":0}' >"$WORKSPACES/$CHANNEL/status.json"
 publish_state
 
 # The app runs as an ordinary user (1000), and this folder is for it alone.

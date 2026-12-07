@@ -1,11 +1,11 @@
 // What a company's own server shows that the sandbox does not: a sign-in form, the page behind an
 // invitation link, and the list of people an administrator looks after.
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
-import { BadgeCheck, Copy, Link2, ShieldCheck, UserPlus } from "lucide-react";
+import { BadgeCheck, Copy, Link2, ShieldCheck, UserMinus, UserPlus } from "lucide-react";
 import { ApiError, account, type Added } from "./api";
 import { Avatar, Modal, fullTime, owned, useNet } from "./bits";
 import { useChat } from "./chatctx";
-import type { Member, NetworkInfo, Role, SessionUser } from "./types";
+import type { Member, NetworkInfo, Revocations, Role, SessionUser } from "./types";
 
 const messageOf = (err: unknown, fallback: string) => (err instanceof ApiError ? err.message : fallback);
 
@@ -199,12 +199,25 @@ export function PeopleDialog({ onClose }: { onClose: () => void }) {
   const chat = useChat();
   const company = net.info.company!;
   const [people, setPeople] = useState<Member[] | null>(null);
+  const [revocations, setRevocations] = useState<Revocations | null>(null);
   const [fresh, setFresh] = useState<Added | null>(null);
   const [adding, setAdding] = useState(false);
+  const [leaving, setLeaving] = useState<Member | null>(null);
+  const [gone, setGone] = useState<{ person: Member; unfinished: string | null } | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
 
-  const load = useCallback(() => account.people().then((found) => setPeople(found.people), (err) => setError(messageOf(err, "The list could not be read."))), []);
+  const load = useCallback(
+    () =>
+      account.people().then(
+        (found) => {
+          setPeople(found.people);
+          setRevocations(found.revocations);
+        },
+        (err) => setError(messageOf(err, "The list could not be read.")),
+      ),
+    [],
+  );
   useEffect(() => {
     void load();
   }, [load]);
@@ -223,7 +236,34 @@ export function PeopleDialog({ onClose }: { onClose: () => void }) {
     }
   };
 
-  const admins = people?.filter((p) => p.role === "admin").length ?? 0;
+  const here = people?.filter((p) => p.state !== "removed") ?? [];
+  const removed = people?.filter((p) => p.state === "removed") ?? [];
+  const admins = here.filter((p) => p.role === "admin").length;
+  const nameOf = (handle: string) => people?.find((p) => p.handle === handle)?.name ?? handle;
+  const behind = revocations?.workspaces.filter((w) => !w.refusing).map((w) => w.name) ?? [];
+  const unfinished = removed.some((p) => p.removed && !p.removed.revoked) || behind.length > 0;
+  // The server finishes what is left of a removal by itself, so the list is read again until it has.
+  useEffect(() => {
+    if (!unfinished) return;
+    const timer = window.setInterval(() => void load(), 4000);
+    return () => window.clearInterval(timer);
+  }, [unfinished, load]);
+
+  const remove = async (person: Member) => {
+    setBusy(person.handle);
+    setError("");
+    try {
+      const done = await account.remove(person.handle);
+      setGone({ person: done.person, unfinished: done.unfinished });
+      setLeaving(null);
+      setFresh(null);
+      await load();
+    } catch (err) {
+      setError(messageOf(err, "They could not be removed."));
+    } finally {
+      setBusy("");
+    }
+  };
 
   return (
     <Modal title={`People at ${company.name}`} onClose={onClose} width={640}>
@@ -233,6 +273,56 @@ export function PeopleDialog({ onClose }: { onClose: () => void }) {
         </p>
 
         {fresh && <LinkBox added={fresh} onDone={() => setFresh(null)} />}
+
+        {gone && (
+          <section className="link-box">
+            <p className="link-head">
+              <BadgeCheck size={16} />
+              <span>
+                <b>{gone.person.name}</b> is removed and can no longer sign in.
+              </span>
+            </p>
+            {gone.unfinished && unfinished ? (
+              <p>
+                One step is still to do, and the server keeps trying by itself: {gone.unfinished}
+              </p>
+            ) : (
+              <p>Their certificate is revoked and their key destroyed. Every workspace's rules now name the certificate as revoked, so every company's node refuses it. What they wrote stays.</p>
+            )}
+            <div className="row end">
+              <button className="ghost small" onClick={() => setGone(null)}>
+                Done
+              </button>
+            </div>
+          </section>
+        )}
+
+        {leaving && (
+          <section className="link-box remove-box" role="alertdialog" aria-label={`Remove ${leaving.name}`}>
+            <p className="link-head">
+              <UserMinus size={16} />
+              <span>
+                Remove <b>{leaving.name}</b> for good?
+              </span>
+            </p>
+            <ul className="plain">
+              <li>They are signed out at once and can never sign in again.</li>
+              <li>Their certificate is revoked and their key destroyed. Every company's node, in every workspace, refuses the certificate from then on.</li>
+              <li>What they wrote stays, under their name.</li>
+              <li>
+                The handle <code>{leaving.handle}</code> is never given to anybody else. This cannot be undone.
+              </li>
+            </ul>
+            <div className="row end">
+              <button className="ghost" onClick={() => setLeaving(null)} disabled={busy === leaving.handle}>
+                Cancel
+              </button>
+              <button className="primary danger" onClick={() => remove(leaving)} disabled={busy === leaving.handle}>
+                {busy === leaving.handle ? "Removing…" : `Remove ${leaving.name.split(" ")[0]}`}
+              </button>
+            </div>
+          </section>
+        )}
 
         {adding ? (
           <AddPerson
@@ -257,7 +347,7 @@ export function PeopleDialog({ onClose }: { onClose: () => void }) {
         {!people && !error && <p className="dim">Reading the list…</p>}
 
         <ul className="member-rows">
-          {people?.map((person) => {
+          {here.map((person) => {
             const self = person.id === chat.user;
             const onlyAdmin = person.role === "admin" && admins === 1;
             const other: Role = person.role === "admin" ? "member" : "admin";
@@ -295,12 +385,42 @@ export function PeopleDialog({ onClose }: { onClose: () => void }) {
                   >
                     {other === "admin" ? "Make administrator" : "Make member"}
                   </button>
+                  {!self && (
+                    <button className="ghost small" disabled={busy === person.handle || onlyAdmin} onClick={() => setLeaving(person)} title="Remove this person for good">
+                      <UserMinus size={13} /> Remove
+                    </button>
+                  )}
                 </div>
               </li>
             );
           })}
         </ul>
-        <p className="dim small">Removing a person is not built yet. Until it is, a person who leaves keeps a working certificate.</p>
+
+        {removed.length > 0 && (
+          <>
+            <h3 className="members-head">Removed</h3>
+            <ul className="member-rows gone">
+              {removed.map((person) => (
+                <li key={person.handle}>
+                  <Avatar name={person.name} color="#8a8e99" size={34} />
+                  <div className="member-who">
+                    <b>{person.name}</b>
+                    <small className="mono">{person.id}</small>
+                    <small>
+                      Removed {person.removed ? fullTime(person.removed.at) : ""} by {nameOf(person.removed?.by ?? "")}
+                      {person.removed && !person.removed.revoked && <span className="tag wait">Certificate not revoked yet</span>}
+                    </small>
+                  </div>
+                </li>
+              ))}
+            </ul>
+            <p className="dim small">
+              {behind.length === 0
+                ? "Every workspace's rules name their certificates as revoked: no company's node accepts them."
+                : `Still being told: ${behind.join(", ")}. Until its rules name the revoked certificates, a node there would accept one. Their keys are destroyed already.`}
+            </p>
+          </>
+        )}
       </div>
     </Modal>
   );

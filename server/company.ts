@@ -12,13 +12,13 @@ import path from "node:path";
 import type { Request, Response, Router } from "express";
 import * as accounts from "./accounts";
 import type { Account, Role } from "./accounts";
-import { enrolPerson } from "./ca";
+import { enrolPerson, revokePerson } from "./ca";
 import * as chat from "./chat";
 import { ChatError, company, dataDir, network, nodeDir, nodeState, type WorkspaceConfig } from "./config";
 import { ask } from "./desk";
-import { translate } from "./fabric";
-import { certificateOf, identityOf, type Identity } from "./people";
-import { hasIdentity, sealIdentity } from "./wallet";
+import { forget, translate } from "./fabric";
+import { certificateOf, forgetIdentity, identityOf, type Identity } from "./people";
+import { destroyIdentity, hasIdentity, sealIdentity } from "./wallet";
 import * as xoLogin from "./xologin";
 
 const COOKIE = "chat_session";
@@ -99,6 +99,7 @@ const joining = new Map<string, Promise<Joined>>();
 
 /** Puts a person in the directory of every workspace this company is on. Safe to call again. */
 function ensureJoined(account: Account): Promise<Joined> {
+  if (account.state === "removed") return Promise.resolve([]);
   const missing = network().workspaces.filter((w) => !account.joined.includes(w.channel));
   if (missing.length === 0) return Promise.resolve([]);
   const under = joining.get(account.handle);
@@ -125,7 +126,7 @@ async function addPerson(input: { handle: string; name: string; title: string; r
   const handle = accounts.checkHandle(input.handle);
   const name = input.name.trim().replace(/\s+/g, " ").slice(0, 40);
   if (!name) throw new ChatError(400, "BAD_INPUT", "A name is required.");
-  if (accounts.accountOf(handle)) throw new ChatError(409, "HANDLE_TAKEN", `There is already someone called ${handle}.`);
+  accounts.checkFree(handle);
 
   if (!hasIdentity(handle)) {
     const { certPem, keyPem } = await enrolPerson(handle);
@@ -148,7 +149,88 @@ const personOf = (account: Account) => ({
   linkWaiting: !!account.invite && account.invite.expires > new Date().toISOString(),
   createdAt: account.createdAt,
   createdBy: account.createdBy,
+  /** When and by whom they were removed, and how far that has got. Null for someone who is still here. */
+  removed: account.removed ?? null,
 });
+
+/* ------------------------------------------------------------------ removing a person */
+
+/** An administrator whose key can sign for the company: whoever removed the person, or else any administrator. */
+function signerFor(by: string): Identity | null {
+  const admins = accounts.currentAccounts().filter((a) => a.role === "admin");
+  const pick = admins.find((a) => a.handle === by) ?? admins[0];
+  return pick ? identityOf(idOf(pick.handle)) : null;
+}
+
+/** Removals being finished right now, so that two tries never overlap. */
+const finishing = new Map<string, Promise<void>>();
+
+/**
+ * Does whatever is left of removing a person. Their account is closed already, so they cannot
+ * sign in. Each step here is safe to do again and is noted when done, so a step that cannot be
+ * done now, because the CA or another company's node is away, is picked up later.
+ *   1. The company's CA revokes their certificate, and will not sign them another.
+ *   2. Their private key is destroyed. The server can never sign as them again.
+ *   3. The node's agent hands every workspace the CA's list of revoked certificates. From the
+ *      block that holds it on, every company's node on that workspace refuses the certificate.
+ *   4. Each workspace's directory says they have left, so nobody can add them to a conversation.
+ */
+function finishRemoval(handle: string): Promise<void> {
+  const under = finishing.get(handle);
+  if (under) return under;
+  const work = (async () => {
+    const account = accounts.accountOf(handle);
+    if (!account?.removed) return;
+    if (!account.removed.revoked) {
+      await revokePerson(handle);
+      accounts.noteRemoval(handle, { revoked: true });
+    }
+    destroyIdentity(handle);
+    await ask("revocations", {}, 180_000);
+    const signer = signerFor(account.removed.by);
+    for (const workspace of network().workspaces) {
+      if (!account.joined.includes(workspace.channel) || account.removed.marked.includes(workspace.channel)) continue;
+      // Rules 1 have no way of saying that someone left. It is said once the workspace has moved to rules 2.
+      if ((workspace.rules ?? 1) < 2 || !signer) continue;
+      try {
+        await chat.removeFromDirectory(signer, workspace, idOf(handle));
+      } catch (err) {
+        const code = translate(err).code;
+        if (code !== "CHAT_NO_CHANGE" && code !== "CHAT_UNKNOWN_USER") throw err;
+      }
+      accounts.noteRemoval(handle, { marked: workspace.channel });
+    }
+  })().finally(() => finishing.delete(handle));
+  finishing.set(handle, work);
+  return work;
+}
+
+/** Whether anything is left to do for a removed person. */
+function removalOpen(account: Account): boolean {
+  if (!account.removed) return false;
+  if (!account.removed.revoked || hasIdentity(account.handle)) return true;
+  return network().workspaces.some((w) => account.joined.includes(w.channel) && !account.removed!.marked.includes(w.channel) && (w.rules ?? 1) >= 2);
+}
+
+const removalTryAt = new Map<string, number>();
+
+/** Called every few seconds: finishes removals that could not be finished when they were asked for. */
+export function finishRemovals(): void {
+  for (const account of accounts.listAccounts()) {
+    if (!removalOpen(account) || (removalTryAt.get(account.handle) ?? 0) > Date.now()) continue;
+    removalTryAt.set(account.handle, Date.now() + 15_000);
+    void finishRemoval(account.handle).catch((err) => console.log(`Removing ${account.handle}: ${translate(err).message} Trying again.`));
+  }
+}
+
+/** Whether each workspace's rules hold this company's list of revoked certificates yet. */
+function revocationsView() {
+  const state = nodeState();
+  return {
+    revoked: state.revoked ?? 0,
+    workspaces: state.workspaces.filter((w) => w.status === "ready").map((w) => ({ channel: w.channel, name: w.home ? company().name : w.name, refusing: w.refusing !== false })),
+  };
+}
 
 /**
  * Where a link in an answer should lead. Over HTTPS that is the chat's own address, whatever the
@@ -223,7 +305,7 @@ export function companyRoutes(router: Router): void {
     "/admin/people",
     route((req) => {
       administrator(req);
-      return { people: accounts.listAccounts().map(personOf) };
+      return { people: accounts.listAccounts().map(personOf), revocations: revocationsView() };
     }),
   );
 
@@ -250,6 +332,30 @@ export function companyRoutes(router: Router): void {
 
   otherCompanyRoutes(router);
 
+  /*
+   * Removes a person for good. Their account closes at once. Then their certificate is revoked,
+   * their key destroyed, and every workspace told: see finishRemoval.
+   */
+  router.delete(
+    "/admin/people/:handle",
+    route(async (req) => {
+      const admin = administrator(req);
+      const handle = String(req.params.handle);
+      if (handle === admin.handle) throw new ChatError(409, "REMOVE_SELF", "You cannot remove yourself. Ask another administrator to.");
+      accounts.removeAccount(handle, admin.handle);
+      forgetIdentity(idOf(handle));
+      forget(idOf(handle));
+      let unfinished: string | null = null;
+      try {
+        await finishRemoval(handle);
+      } catch (err) {
+        // They are locked out already. What is left is tried again every few seconds.
+        unfinished = translate(err).message;
+      }
+      return { person: personOf(accounts.accountOf(handle)!), revocations: revocationsView(), unfinished };
+    }),
+  );
+
   router.patch(
     "/admin/people/:handle",
     route((req) => {
@@ -271,6 +377,7 @@ let xoQueue: Promise<unknown> = Promise.resolve();
 function xoAccount(who: xoLogin.XoPerson): Promise<Account> {
   const work = xoQueue.then(async () => {
     const before = accounts.accountOfXo(who.subject);
+    if (before?.state === "removed") throw new ChatError(403, "REMOVED", "This account was removed. Ask an administrator.");
     if (before) return before;
     const handle = accounts.freeHandle(who.email);
     await addPerson({ handle, name: who.name, title: "", role: "member" }, "xo-login");
@@ -419,7 +526,7 @@ function companiesView() {
     card: { ...cardView(own), text: wrap(CARD, own) },
     workspaces: state.workspaces
       .filter((w) => !w.home)
-      .map((w) => ({ channel: w.channel, name: w.name, createdBy: w.createdBy, createdAt: w.createdAt, status: w.status, approvals: w.approvals, members: w.members.map(member) })),
+      .map((w) => ({ channel: w.channel, name: w.name, createdBy: w.createdBy, createdAt: w.createdAt, status: w.status, approvals: w.approvals, rules: w.rules ?? 1, move: w.move ?? null, leftAt: w.leftAt ?? null, members: w.members.map(member) })),
   };
 }
 
@@ -442,7 +549,7 @@ export function joinEveryone(): void {
   if (joiningEveryone) return;
   joiningEveryone = true;
   void (async () => {
-    for (const account of accounts.listAccounts()) {
+    for (const account of accounts.currentAccounts()) {
       if ((tryAgainAt.get(account.handle) ?? 0) > Date.now()) continue;
       try {
         await ensureJoined(account);
@@ -476,9 +583,12 @@ function otherCompanyRoutes(router: Router): void {
   /* What a pasted card says, before anything is done with it. */
   router.post(
     "/admin/cards/check",
-    route((req) => {
+    route(async (req) => {
       administrator(req);
-      return cardView(readCard(req.body?.text));
+      const card = readCard(req.body?.text);
+      // The node checks that the card adds up, and refuses one that does not in words of its own.
+      await ask("card", { card }, 30_000);
+      return cardView(card);
     }),
   );
 
@@ -509,7 +619,9 @@ function otherCompanyRoutes(router: Router): void {
     }),
   );
 
-  /* The invitation again, for a company that has not accepted yet or has lost it. */
+  proposalRoutes(router);
+
+  /* The invitation again, for a company that has not accepted yet, has lost it, or was added since. */
   router.get(
     "/admin/workspaces/:channel/invitation",
     route(async (req) => {
@@ -533,6 +645,164 @@ function otherCompanyRoutes(router: Router): void {
       administrator(req);
       const joined = await ask<InvitationView>("accept", { invitation: unwrap(INVITATION, req.body?.text, "an invitation") });
       return { ...joined, ...companiesView() };
+    }),
+  );
+}
+
+/* ------------------------------------------------------------------ one company more, or one fewer */
+
+// The companies on a workspace are named in its rules, and Fabric changes those when more than half
+// of the companies' administrators have signed the change. One company proposes. The proposal is
+// kept on the workspace's own ledger, so the others see it without anything being sent by hand,
+// and each that agrees has its node check the change and sign it.
+
+/** What the node's agent answers when it has written down or signed such a change. */
+interface SignedChange {
+  kind: "add" | "remove";
+  company: string;
+  name: string;
+  card: string;
+  update: string;
+  signed: string[];
+  needed: number;
+  /** True when this signature made it more than half, and the change was handed to the orderers. */
+  submitted: boolean;
+}
+
+/** A shared workspace that people can use, for a change to its companies. Such changes need rules 2. */
+function changeable(channel: string): WorkspaceConfig {
+  const shared = nodeState().workspaces.some((w) => w.channel === channel && !w.home && w.status === "ready");
+  const workspace = shared ? network().workspaces.find((w) => w.channel === channel) : undefined;
+  if (!workspace) throw new ChatError(404, "NO_SUCH_WORKSPACE", "There is no shared workspace by that name that is ready.");
+  if ((workspace.rules ?? 1) < 2) {
+    throw new ChatError(409, "OLD_RULES", "This workspace still runs rules 1, which cannot add or remove a company. It moves to rules 2 by itself once every company on it runs release 0.4.0 or newer.");
+  }
+  return workspace;
+}
+
+function proposalView(proposal: chat.Proposal, workspace: WorkspaceConfig) {
+  const state = nodeState();
+  const me = company().id;
+  let fingerprint = "";
+  if (proposal.card) {
+    try {
+      fingerprint = fingerprintOf((JSON.parse(proposal.card) as Card).ca);
+    } catch {
+      // A card that does not read is shown without a fingerprint, and the node refuses to sign for it.
+    }
+  }
+  const known = state.companies[proposal.company];
+  const nameOf = (id: string) => (id === me ? company().name : (state.companies[id]?.name ?? id));
+  return {
+    id: proposal.id,
+    kind: proposal.kind,
+    company: { id: proposal.company, name: proposal.name, fingerprint, self: proposal.company === me, known: !known ? "new" : !fingerprint || known.fingerprint === fingerprint ? "same" : "different" },
+    by: proposal.by,
+    at: proposal.at,
+    status: proposal.status,
+    closedAt: proposal.closedAt ?? null,
+    approvals: proposal.approvals.map((id) => ({ id, name: nameOf(id) })),
+    /** How many of the workspace's companies must agree: more than half. */
+    needed: Math.floor(workspace.orgs.length / 2) + 1,
+    mine: proposal.approvals.includes(me),
+  };
+}
+
+/**
+ * Writes down on the ledger what has just been done to a workspace's companies. By then the
+ * change is in force, and for a moment the peers do not yet agree on who endorses: a note that a
+ * company just taken off helped to endorse is turned down by every peer. So the note is tried a
+ * few times. If it still fails, the change stands all the same, and the list of proposals closes
+ * it the next time anyone looks.
+ */
+async function afterwards<T>(write: () => Promise<T>): Promise<T | null> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await write();
+    } catch (err) {
+      if (attempt === 4 || translate(err).code === "CHAT_NO_CHANGE") return null;
+      await sleep(2500);
+    }
+  }
+}
+
+function proposalRoutes(router: Router): void {
+  const at = "/admin/workspaces/:channel/proposals";
+
+  router.get(
+    at,
+    route(async (req) => {
+      administrator(req);
+      const workspace = changeable(String(req.params.channel));
+      const me = sessionIdentity(req);
+      let list = await chat.proposals(me, workspace);
+      // A proposal whose change is in the workspace's rules is done, whoever's signature it was that carried it.
+      for (const proposal of list.filter((p) => p.status === "open")) {
+        const there = workspace.orgs.includes(proposal.company);
+        if (there === (proposal.kind === "add")) await chat.closeProposal(me, workspace, proposal.id, "done").catch(() => undefined);
+      }
+      if (list.some((p) => p.status === "open")) list = await chat.proposals(me, workspace);
+      return { proposals: list.map((p) => proposalView(p, workspace)).reverse() };
+    }),
+  );
+
+  /* Proposes adding the company whose card is given, or removing a company: this one, to leave, or another. */
+  router.post(
+    at,
+    route(async (req) => {
+      administrator(req);
+      const channel = String(req.params.channel);
+      const workspace = changeable(channel);
+      const me = sessionIdentity(req);
+      const kind = req.body?.kind === "remove" ? "remove" : "add";
+      const card = kind === "add" ? readCard(req.body?.text) : null;
+      const subject = card ? card.id : typeof req.body?.company === "string" ? req.body.company : "";
+      if (!subject) throw new ChatError(400, "BAD_INPUT", "Say which company.");
+      if (card && workspace.orgs.includes(card.id)) throw new ChatError(409, "ALREADY_THERE", `${card.name} is on this workspace already.`);
+      if (!card && !workspace.orgs.includes(subject)) throw new ChatError(404, "NOT_THERE", "That company is not on this workspace.");
+      if ((await chat.proposals(me, workspace)).some((p) => p.status === "open" && p.company === subject)) {
+        throw new ChatError(409, "ALREADY_PROPOSED", "There is an open proposal about that company already.");
+      }
+      // "kind" is the request's own name for what it is, so what to do to the company travels as "change".
+      const made = await ask<SignedChange>("propose", card ? { channel, change: kind, card } : { channel, change: kind, company: subject });
+      const written = await chat.propose(me, workspace, { kind: made.kind, company: made.company, name: made.name, card: made.card, update: made.update });
+      if (made.submitted) await afterwards(() => chat.closeProposal(me, workspace, written.result.id, "done"));
+      return { proposal: proposalView({ ...written.result, status: made.submitted ? "done" : "open" }, workspace), submitted: made.submitted };
+    }),
+  );
+
+  /* This company agrees: its node checks that the change does what the proposal says, and signs it. */
+  router.post(
+    `${at}/:id/approve`,
+    route(async (req) => {
+      administrator(req);
+      const channel = String(req.params.channel);
+      const workspace = changeable(channel);
+      const me = sessionIdentity(req);
+      const proposal = (await chat.proposals(me, workspace)).find((p) => p.id === String(req.params.id));
+      if (!proposal) throw new ChatError(404, "NO_SUCH_PROPOSAL", "There is no such proposal.");
+      if (proposal.status !== "open") throw new ChatError(410, "CLOSED", "This proposal is closed.");
+      const signed = await ask<SignedChange>("sign", { channel, proposal: { kind: proposal.kind, company: proposal.company, card: proposal.card ?? "", update: proposal.update } });
+      let latest = proposal;
+      if (!proposal.approvals.includes(company().id)) {
+        // If this signature carried the change, the workspace's companies have changed by now.
+        const noted = signed.submitted
+          ? await afterwards(() => chat.approveProposal(me, workspace, proposal.id, signed.update))
+          : await chat.approveProposal(me, workspace, proposal.id, signed.update);
+        if (noted) latest = noted.result;
+      }
+      if (signed.submitted) await afterwards(() => chat.closeProposal(me, workspace, proposal.id, "done"));
+      return { proposal: proposalView({ ...latest, status: signed.submitted ? "done" : "open" }, workspace), submitted: signed.submitted };
+    }),
+  );
+
+  router.post(
+    `${at}/:id/withdraw`,
+    route(async (req) => {
+      administrator(req);
+      const workspace = changeable(String(req.params.channel));
+      const done = await chat.closeProposal(sessionIdentity(req), workspace, String(req.params.id), "withdrawn");
+      return { proposal: proposalView(done.result, workspace) };
     }),
   );
 }
@@ -602,13 +872,13 @@ function operatorDoor(port: number): void {
         const waiting = first?.state === "invited";
         const stillGood = !!first?.invite && first.invite.expires > new Date().toISOString();
         const link = first && waiting && !stillGood ? linkOf(localAddress(), accounts.newInvite(first.handle).token) : null;
-        return answer(200, { company: name, id, address: localAddress(), open: !company().https && listen.address !== "127.0.0.1", people: accounts.listAccounts().length, admin: first ? { name: first.name, id: idOf(first.handle) } : null, link, unopened: waiting && stillGood });
+        return answer(200, { company: name, id, address: localAddress(), open: !company().https && listen.address !== "127.0.0.1", people: accounts.currentAccounts().length, admin: first ? { name: first.name, id: idOf(first.handle) } : null, link, unopened: waiting && stillGood });
       }
       if (url.pathname === "/admin-link" && req.method === "POST") {
         const handle = url.searchParams.get("handle") || admin.handle;
         const account = accounts.accountOf(handle);
-        const admins = accounts.listAccounts().filter((a) => a.role === "admin").map((a) => a.handle);
-        if (!account || account.role !== "admin") return answer(404, { error: `${handle} is not an administrator. The administrators are: ${admins.join(", ") || "none yet"}.` });
+        const admins = accounts.currentAccounts().filter((a) => a.role === "admin").map((a) => a.handle);
+        if (!account || account.role !== "admin" || account.state === "removed") return answer(404, { error: `${handle} is not an administrator. The administrators are: ${admins.join(", ") || "none yet"}.` });
         return answer(200, { name: account.name, id: idOf(account.handle), link: linkOf(localAddress(), accounts.newInvite(handle).token) });
       }
       return answer(404, { error: "There is nothing at that address." });

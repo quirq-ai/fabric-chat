@@ -169,7 +169,7 @@ function ScopeInfo({ conv, long, warn, holders, onAddPeople }: { conv: Conversat
   const [adding, setAdding] = useState(false);
   const [picked, setPicked] = useState<string[]>([]);
   // Only people whose company keeps this scope can be added: their own node must be able to hold it.
-  const eligible = (chat.overview?.people ?? []).filter((p) => !conv.members.includes(p.id) && holders.includes(net.orgOfMsp(p.msp)?.code ?? ""));
+  const eligible = (chat.overview?.people ?? []).filter((p) => !p.leftAt && !conv.members.includes(p.id) && holders.includes(net.orgOfMsp(p.msp)?.code ?? ""));
   return (
     <section className={`scope-info${warn ? " warn" : ""}`}>
       <p>{long}</p>

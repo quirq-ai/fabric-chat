@@ -51,6 +51,8 @@ export interface WorkspaceConfig {
   about: string;
   orgs: string[];
   collections: { name: string; orgs: string[] }[];
+  /** Which of the chat's numbered rules the workspace runs. Left out in the sandbox, which runs one set only. */
+  rules?: number;
 }
 
 /** A company's own server only: the company it belongs to. */
@@ -147,10 +149,18 @@ export interface NodeWorkspace {
   createdAt: string;
   /** True for the company's own workspace, which no other company is on. */
   home: boolean;
-  /** waiting: for other companies' nodes to join. agreeing: on the rules. ready: people can chat. */
-  status: "waiting" | "agreeing" | "ready";
+  /** waiting: for other companies' nodes to join. agreeing: on the rules. ready: people can chat. left: this company is no longer on it. */
+  status: "waiting" | "agreeing" | "ready" | "left";
+  /** When this company left, if it has. */
+  leftAt?: string;
   /** While agreeing: which companies have approved the rules so far. */
   approvals: Record<string, boolean>;
+  /** Which of the chat's numbered rules the workspace runs. */
+  rules?: number;
+  /** While the workspace is on its way to newer rules: which ones, and which companies are ready for them. */
+  move?: { to: number; approvals: Record<string, boolean> } | null;
+  /** False while this company has revoked a certificate that the workspace's rules do not name yet. */
+  refusing?: boolean;
 }
 
 /** Another company, as its card describes it. */
@@ -167,6 +177,8 @@ export interface KnownCompany {
 export interface NodeState {
   workspaces: NodeWorkspace[];
   companies: Record<string, KnownCompany>;
+  /** How many certificates this company's authority has revoked. */
+  revoked?: number;
 }
 
 const stateFile = () => path.join(nodeDir, "workspaces.json");
@@ -251,6 +263,7 @@ function companyNetwork(): NetworkConfig {
       about: w.home ? `${org.name} only. No other company holds a copy of this workspace.` : `Shared by ${list(w.members.map(nameOf))}. Each company's node keeps a full copy.`,
       orgs: w.members,
       collections: [],
+      rules: w.rules ?? 1,
     })),
     company: {
       ...node.company,

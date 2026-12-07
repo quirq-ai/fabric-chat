@@ -67,11 +67,19 @@ export interface Member {
   name: string;
   title: string;
   role: Role;
-  /** invited: has a certificate, but has not chosen a password yet. */
-  state: "invited" | "active";
+  /** invited: has a certificate, but has not chosen a password yet. removed: an administrator removed them. */
+  state: "invited" | "active" | "removed";
   linkWaiting: boolean;
   createdAt: string;
   createdBy: string;
+  /** When and by whom they were removed, and how far that has got. */
+  removed: { at: string; by: string; revoked: boolean; marked: string[] } | null;
+}
+
+/** Whether each workspace's rules name the certificates this company has revoked yet. */
+export interface Revocations {
+  revoked: number;
+  workspaces: { channel: string; name: string; refusing: boolean }[];
 }
 
 /** A company's card, as an administrator is shown it before trusting it. */
@@ -93,10 +101,31 @@ export interface SharedWorkspace {
   name: string;
   createdBy: string;
   createdAt: string;
-  /** waiting: for other companies' nodes to join. agreeing: on the rules. ready: people can chat. */
-  status: "waiting" | "agreeing" | "ready";
+  /** waiting: for other companies' nodes to join. agreeing: on the rules. ready: people can chat. left: this company is no longer on it. */
+  status: "waiting" | "agreeing" | "ready" | "left";
   approvals: Record<string, boolean>;
+  /** Which of the chat's numbered rules the workspace runs. */
+  rules: number;
+  /** While it is on its way to newer rules: which ones, and which companies are ready for them. */
+  move: { to: number; approvals: Record<string, boolean> } | null;
+  leftAt: string | null;
   members: { id: string; name: string; color: string; fingerprint: string; self: boolean }[];
+}
+
+/** A change to the companies on a workspace, put before the others. */
+export interface ProposalView {
+  id: string;
+  kind: "add" | "remove";
+  company: { id: string; name: string; fingerprint: string; self: boolean; known: "new" | "same" | "different" };
+  by: string;
+  at: string;
+  status: "open" | "done" | "withdrawn";
+  closedAt: string | null;
+  approvals: { id: string; name: string }[];
+  /** How many of the workspace's companies must agree: more than half. */
+  needed: number;
+  /** True when this company has agreed. */
+  mine: boolean;
 }
 
 export interface CompaniesView {

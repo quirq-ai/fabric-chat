@@ -8,6 +8,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -79,6 +80,9 @@ func (c *Chat) Join(ctx contractapi.TransactionContextInterface, details string)
 		if json.Unmarshal(raw, &old) == nil && old.JoinedAt != "" {
 			profile.JoinedAt = old.JoinedAt
 		}
+		if old.LeftAt != "" {
+			return "", fail("CHAT_LEFT", "%s has left this workspace", s.me.ID)
+		}
 	}
 	profile.Name, profile.Title, profile.TxID = name, short(in.Title, maxName), s.txID
 	raw, err := s.put(keyProfile+s.me.ID, profile)
@@ -106,6 +110,267 @@ func (c *Chat) Directory(ctx contractapi.TransactionContextInterface) (string, e
 		people = append(people, e.value)
 	}
 	return toJSON(people)
+}
+
+// Remove says that one of the caller's own company's people has left: {id}.
+//
+// A company speaks for its own people, so anyone at the same company may say it. The app lets only
+// an administrator. From then on that person can write nothing here and cannot be added to a
+// conversation. What they wrote stays, and so does their entry: their handle is never used again.
+func (c *Chat) Remove(ctx contractapi.TransactionContextInterface, details string) (string, error) {
+	s, err := open(ctx, scopePublic)
+	if err != nil {
+		return "", err
+	}
+	var in struct {
+		ID string `json:"id"`
+	}
+	if err := s.input(details, &in); err != nil {
+		return "", err
+	}
+	parts := userRe.FindStringSubmatch(in.ID)
+	if parts == nil {
+		return "", fail("CHAT_BAD_INPUT", "%q is not a person's id", in.ID)
+	}
+	if parts[2] != s.me.MSP {
+		return "", fail("CHAT_NOT_YOURS", "%s works at another company. Only %s can say that one of its people has left", in.ID, parts[2])
+	}
+	if err := s.joined(); err != nil {
+		return "", err
+	}
+	profile, err := s.profile(in.ID)
+	if err != nil {
+		return "", err
+	}
+	if profile == nil {
+		return "", fail("CHAT_UNKNOWN_USER", "%s has not joined this workspace", in.ID)
+	}
+	if profile.LeftAt != "" {
+		return "", fail("CHAT_NO_CHANGE", "%s has left this workspace already", in.ID)
+	}
+	profile.LeftAt, profile.LeftBy, profile.TxID = s.at, s.me.ID, s.txID
+	raw, err := s.put(keyProfile+in.ID, profile)
+	if err != nil {
+		return "", err
+	}
+	if err := s.announce("profile", "", ""); err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+/* ---------------------------------------------------------------- the rules, and who is on the workspace */
+
+// rulesNumber is the number of these rules. Release 0.3.0 ran rules 1, which had no way of saying
+// so: a workspace whose chaincode does not know the Rules function runs rules 1.
+const rulesNumber = 2
+
+// Rules says which rules this workspace runs.
+func (c *Chat) Rules(ctx contractapi.TransactionContextInterface) (string, error) {
+	return toJSON(map[string]interface{}{"rules": rulesNumber})
+}
+
+// signedUpdate checks that a proposal's change is there and is base64 of a sensible size.
+func signedUpdate(update string) error {
+	if update == "" || len(update) > maxUpdate {
+		return fail("CHAT_BAD_INPUT", "a proposal needs its signed change, of at most %d characters", maxUpdate)
+	}
+	if _, err := base64.StdEncoding.DecodeString(update); err != nil {
+		return fail("CHAT_BAD_INPUT", "the signed change is not base64")
+	}
+	return nil
+}
+
+func (s *session) proposal(id string) (*Proposal, error) {
+	if !proposalRe.MatchString(id) {
+		return nil, fail("CHAT_BAD_INPUT", "that is not a proposal id")
+	}
+	raw, err := s.get(keyProposal + id)
+	if err != nil {
+		return nil, err
+	}
+	if raw == nil {
+		return nil, fail("CHAT_NOT_FOUND", "there is no such proposal")
+	}
+	var proposal Proposal
+	if err := json.Unmarshal(raw, &proposal); err != nil {
+		return nil, fail("CHAT_LEDGER", "the proposal is not readable")
+	}
+	return &proposal, nil
+}
+
+// Propose puts a change to the workspace's companies before the others:
+// {kind: "add"|"remove", company, name, card, update}.
+//
+// The proposer's company has signed the change already, so it counts as the first to agree. A
+// company may be the subject of one open proposal at a time.
+func (c *Chat) Propose(ctx contractapi.TransactionContextInterface, details string) (string, error) {
+	s, err := open(ctx, scopePublic)
+	if err != nil {
+		return "", err
+	}
+	var in struct {
+		Kind    string `json:"kind"`
+		Company string `json:"company"`
+		Name    string `json:"name"`
+		Card    string `json:"card"`
+		Update  string `json:"update"`
+	}
+	if err := s.input(details, &in); err != nil {
+		return "", err
+	}
+	if err := s.joined(); err != nil {
+		return "", err
+	}
+	if in.Kind != "add" && in.Kind != "remove" {
+		return "", fail("CHAT_BAD_INPUT", "kind must be add or remove")
+	}
+	if !mspRe.MatchString(in.Company) {
+		return "", fail("CHAT_BAD_INPUT", "%q is not a company's id", in.Company)
+	}
+	name := short(in.Name, 60)
+	if name == "" {
+		return "", fail("CHAT_BAD_INPUT", "the company's name is required")
+	}
+	if in.Kind == "add" {
+		var card struct {
+			ID string `json:"id"`
+		}
+		if in.Card == "" || len(in.Card) > maxCard || json.Unmarshal([]byte(in.Card), &card) != nil || card.ID != in.Company {
+			return "", fail("CHAT_BAD_INPUT", "adding a company needs that company's card")
+		}
+	} else if in.Card != "" {
+		return "", fail("CHAT_BAD_INPUT", "removing a company takes no card")
+	}
+	if err := signedUpdate(in.Update); err != nil {
+		return "", err
+	}
+	entries, err := s.scan(keyProposal, "")
+	if err != nil {
+		return "", err
+	}
+	for _, e := range entries {
+		var other Proposal
+		if json.Unmarshal(e.value, &other) == nil && other.Status == "open" && other.Company == in.Company {
+			return "", fail("CHAT_NAME_TAKEN", "there is an open proposal about %s already", in.Company)
+		}
+	}
+	proposal := &Proposal{
+		DocType: "proposal", ID: "p-" + s.txID[:16], Kind: in.Kind, Company: in.Company, Name: name, Card: in.Card,
+		Update: in.Update, Approvals: []string{s.me.MSP}, By: s.me.ID, At: s.at, Status: "open", TxID: s.txID,
+	}
+	raw, err := s.put(keyProposal+proposal.ID, proposal)
+	if err != nil {
+		return "", err
+	}
+	if err := s.announce("proposal", "", ""); err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// Approve adds the caller's company to those that agree to a proposal: {id, update}. update is the
+// same change with that company's signature added to the ones it already carried.
+func (c *Chat) Approve(ctx contractapi.TransactionContextInterface, details string) (string, error) {
+	s, err := open(ctx, scopePublic)
+	if err != nil {
+		return "", err
+	}
+	var in struct {
+		ID     string `json:"id"`
+		Update string `json:"update"`
+	}
+	if err := s.input(details, &in); err != nil {
+		return "", err
+	}
+	if err := s.joined(); err != nil {
+		return "", err
+	}
+	proposal, err := s.proposal(in.ID)
+	if err != nil {
+		return "", err
+	}
+	if proposal.Status != "open" {
+		return "", fail("CHAT_GONE", "this proposal is closed")
+	}
+	if contains(proposal.Approvals, s.me.MSP) {
+		return "", fail("CHAT_NO_CHANGE", "%s has agreed to this already", s.me.MSP)
+	}
+	if err := signedUpdate(in.Update); err != nil {
+		return "", err
+	}
+	proposal.Update, proposal.Approvals, proposal.TxID = in.Update, append(proposal.Approvals, s.me.MSP), s.txID
+	raw, err := s.put(keyProposal+proposal.ID, proposal)
+	if err != nil {
+		return "", err
+	}
+	if err := s.announce("proposal", "", ""); err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// Close ends a proposal: {id, outcome: "done"|"withdrawn"}. Done means the change took effect,
+// which every company's node sees for itself in the channel's rules. Only the company that made a
+// proposal can withdraw it.
+func (c *Chat) Close(ctx contractapi.TransactionContextInterface, details string) (string, error) {
+	s, err := open(ctx, scopePublic)
+	if err != nil {
+		return "", err
+	}
+	var in struct {
+		ID      string `json:"id"`
+		Outcome string `json:"outcome"`
+	}
+	if err := s.input(details, &in); err != nil {
+		return "", err
+	}
+	if err := s.joined(); err != nil {
+		return "", err
+	}
+	if in.Outcome != "done" && in.Outcome != "withdrawn" {
+		return "", fail("CHAT_BAD_INPUT", "outcome must be done or withdrawn")
+	}
+	proposal, err := s.proposal(in.ID)
+	if err != nil {
+		return "", err
+	}
+	if proposal.Status != "open" {
+		return "", fail("CHAT_NO_CHANGE", "this proposal is closed already")
+	}
+	if by := userRe.FindStringSubmatch(proposal.By); in.Outcome == "withdrawn" && (by == nil || by[2] != s.me.MSP) {
+		return "", fail("CHAT_NOT_YOURS", "only the company that made this proposal can withdraw it")
+	}
+	proposal.Status, proposal.ClosedAt, proposal.TxID = in.Outcome, s.at, s.txID
+	raw, err := s.put(keyProposal+proposal.ID, proposal)
+	if err != nil {
+		return "", err
+	}
+	if err := s.announce("proposal", "", ""); err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// Proposals lists every proposal this workspace has had, oldest first.
+func (c *Chat) Proposals(ctx contractapi.TransactionContextInterface) (string, error) {
+	s, err := open(ctx, scopePublic)
+	if err != nil {
+		return "", err
+	}
+	entries, err := s.scan(keyProposal, "")
+	if err != nil {
+		return "", err
+	}
+	proposals := make([]*Proposal, 0, len(entries))
+	for _, e := range entries {
+		var proposal Proposal
+		if json.Unmarshal(e.value, &proposal) == nil {
+			proposals = append(proposals, &proposal)
+		}
+	}
+	sort.SliceStable(proposals, func(i, j int) bool { return proposals[i].At < proposals[j].At })
+	return toJSON(proposals)
 }
 
 /* ---------------------------------------------------------------- conversations */

@@ -6,7 +6,7 @@
 // still unlock every key: it signs on people's behalf, the way a company's mail server sends on
 // theirs. Keeping keys in a hardware module, or on people's own devices, is a later step.
 import { createCipheriv, createDecipheriv, createPrivateKey, randomBytes, type KeyObject } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { ChatError, dataDir, nodeDir } from "./config";
 
@@ -40,6 +40,21 @@ export function sealIdentity(handle: string, certPem: string, keyPem: string): v
   writeFileSync(path.join(dir, "key.enc.new"), JSON.stringify(sealed) + "\n", { mode: 0o600 });
   renameSync(path.join(dir, "key.enc.new"), path.join(dir, "key.enc"));
   writeFileSync(path.join(dir, "cert.pem"), certPem, { mode: 0o600 });
+}
+
+/**
+ * Destroys a person's private key, when they are removed. The server can never sign as them again.
+ * Their certificate is kept: it is public, and it says whose messages theirs were.
+ */
+export function destroyIdentity(handle: string): void {
+  rmSync(path.join(folder(handle), "key.enc"), { force: true });
+  rmSync(path.join(folder(handle), "key.enc.new"), { force: true });
+}
+
+/** A person's certificate, whether or not their key is still held. */
+export function certificateOn(handle: string): string | null {
+  const file = path.join(folder(handle), "cert.pem");
+  return existsSync(file) ? readFileSync(file, "utf8") : null;
 }
 
 export function openIdentity(handle: string): { certPem: string; key: KeyObject } {

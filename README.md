@@ -38,10 +38,10 @@ Then open http://localhost:4700 and choose who you are.
 | `npm test` | The chaincode's unit tests, then an end-to-end check against the running network |
 | `npm run images` | Build the three images a company's own server runs. With `-- --push <name>`, send them to a registry too |
 | `npm run company -- "<name>" <id>` | Start one more company on this machine, in a folder of its own under `companies/` |
-| `npm run test:company` | Launch a throwaway company from those images, run 86 checks against it, and remove it |
-| `npm run test:companies` | Launch three throwaway companies, have them share workspaces through their own apps, and remove them |
+| `npm run test:company` | Launch a throwaway company from those images, run 105 checks against it, and remove it |
+| `npm run test:companies` | Launch three throwaway companies, have them share workspaces through their own apps, add a company to one and take one off again, and remove them |
 | `npm run test:servers` | Two companies on two stand-in servers: images from a registry, HTTPS, a shared workspace, a backup and a restore. Needs five more images, which it names if they are missing |
-| `npm run test:upgrade -- scripts/releases/0.2.0 0.2.0` | Move two throwaway companies that share a workspace from an older release to this one. It needs the older release's two files, kept in that folder, and its images on the machine |
+| `npm run test:upgrade -- scripts/releases/0.3.0 0.3.0` | Move two throwaway companies that share a workspace from an older release to this one, and their workspaces to this release's rules. It needs the older release's two files, kept in that folder, and its images on the machine |
 
 `npm test` writes a few test channels to the ledger. A ledger cannot forget them, so run `npm run net:down` and `npm run net:up` afterwards if you want a clean one.
 
@@ -125,7 +125,7 @@ The app tells you where a conversation will be kept before you create it:
 
 ## A company on its own server
 
-The sandbox runs every company on one machine and asks for no passwords. The plan is for each company to run its own copy on its own server, add its own people, and connect to other companies when it chooses to. [docs/many-companies.md](docs/many-companies.md) is a short guide to that plan, in five steps. The first three are built: a company can launch on its own with real sign-in, two or more such companies can share a workspace, and they can do it from separate servers, over HTTPS, with backups. That last step has run on a stand-in for two servers, not yet on two real ones.
+The sandbox runs every company on one machine and asks for no passwords. The plan is for each company to run its own copy on its own server, add its own people, and connect to other companies when it chooses to. [docs/many-companies.md](docs/many-companies.md) is a short guide to that plan, in five steps. The first four are built: a company can launch on its own with real sign-in, two or more such companies can share a workspace, they can do it from separate servers, over HTTPS, with backups, and they can live with it: remove a person, take a release that brings new rules, and change which companies are on a workspace. The third step has run on a stand-in for two servers, not yet on two real ones.
 
 ![The sign-in page of a company's own server](docs/screens/company-sign-in.png)
 
@@ -164,7 +164,7 @@ The template is three files: [company.json](node-template/company.json), the [ch
 
 An administrator opens **Other companies** and does three things with the other company's administrator. Nothing secret changes hands.
 
-1. **They swap cards.** A card is a company's public face: its name, its root certificate and where its nodes are.
+1. **They swap cards.** A card is a company's public face: its name, its root certificate, where its nodes are and, once it has removed someone, its list of revoked certificates.
 2. **One starts a workspace** from the other's card, and sends back an invitation: the new ledger's first block, with both cards.
 3. **The other accepts.** Its node first works out what the block should say for those cards, and joins only if the block says exactly that.
 
@@ -201,12 +201,25 @@ Two lines in `company.json` put a company on the internet, once its three names 
 
 `npm run test:servers` proves all of it on one computer. Each company's server is a container running a Docker of its own, at its own address. Around them are a name server, a registry and Pebble, the test server Let's Encrypt publishes. The two servers share nothing but that network. The check launches a company on each, connects them, switches one off and on, and then destroys one and restores it on an empty server from its backup: 59 checks in about six minutes.
 
-What it does not do yet: run on two real servers, which is the one thing left of this step. Removing a person. Adding a company to a workspace, or leaving one.
+What it does not do yet: run on two real servers, which is the one thing left of this step.
+
+### After the first day
+
+People leave, the software moves on, and the companies on a workspace change. Release 0.4.0 handles all three.
+
+- **Removing a person.** An administrator chooses **Remove** in People. The account is closed, the company's certificate authority revokes the certificate, the server destroys the key, and the list of revoked certificates is written into every workspace the company is on. From that block on, every company's node refuses the certificate. The list also travels with the company's card, so a workspace it joins later refuses those certificates from its first block. What the person wrote stays, and their handle is never given to anybody else.
+- **The chat's rules have numbers.** Release 0.3.0 ran rules 1, and 0.4.0 brings rules 2 and still runs rules 1 beside them. A company's own workspace moves when its server takes the release. A shared workspace moves when every company on it has, and carries on under the old rules until then.
+- **One company more, or one fewer.** A company proposes the change in **Other companies**, and it takes effect once more than half of the workspace's companies have agreed. The proposal is kept on the workspace's own ledger, and each node checks what it is about to sign. A company can leave the same way, and the others can remove one that has gone silent.
+
+![Another company's administrator finds the proposal to add a company, and can agree to it](docs/screens/companies-proposal.png)
+
+`npm run test:company`, `test:companies` and `test:upgrade` carry each of these out, start to finish, between companies launched from the template on one machine. The guide's section "Living with it" says what happens underneath, and the three traps found on the way.
 
 ## How it is built
 
 ```
 chaincode/chat/       the chat's rules, in Go. The same for the sandbox and for a company's own server
+  rules1/             rules 1, exactly as release 0.3.0 ran them. Never edited
 server/               the app server: Fabric Gateway client, block decoder, HTTP API, sign-in
 web/                  the pages: React
 docs/                 the figures on this page, and the guide to many companies
@@ -225,7 +238,8 @@ ctl/                  the admin tool its server runs: certificates, first blocks
 companies/            companies started on this machine, each in a folder of its own. Git ignores it
 Dockerfile            the image of the app
 scripts/              images.mjs builds the three images; company-check.mjs and companies-check.mjs test
-                      one company, and three sharing workspaces, end to end
+                      one company, and three sharing workspaces, end to end; upgrade-check.mjs moves two
+                      companies from the release before, whose files are kept in releases/
 ```
 
 ### The chaincode
@@ -239,8 +253,13 @@ One contract, `chat`, in [chaincode/chat](chaincode/chat). Every function that w
 | `Post`, `Messages`, `Edit`, `Delete`, `React` | Messages. Only the author may edit or delete. Delete blanks a public message and purges a private one. |
 | `History` | Every version a public message has had. |
 | `Inspect` | What the peer running it holds for one key: the record, or only its hash. This is what "Who holds this message" asks each company's peer. |
+| `Rules` | The number of the rules this program is: 2. Rules 1 have no such function. |
+| `Remove` | A company says that one of its own people has left. The directory keeps the entry and the date, and that person can no longer join, be added to a conversation, or write. |
+| `Propose`, `Approve`, `Close`, `Proposals` | A change to which companies are on the workspace, kept with the signatures gathered so far. One company proposes, the others add theirs, and whoever completes more than half hands the change to the orderers. |
 
-Records are kept under readable keys: `profile~alice@AsterMSP`, `conv~general`, `msg~general~1794489506634-ee38f29a`, `react~general~<message>~tada~bob@BirchMSP`.
+Records are kept under readable keys: `profile~alice@AsterMSP`, `conv~general`, `msg~general~1794489506634-ee38f29a`, `react~general~<message>~tada~bob@BirchMSP`, `proposal~p-41c2a07be95d3f18`.
+
+The program above is rules 2. [chaincode/chat/rules1](chaincode/chat/rules1) is a copy of the rules as release 0.3.0 ran them, built into the same image as a second program, so that a workspace that has not moved yet is still served by the code it agreed to.
 
 ### The app server
 
@@ -248,7 +267,7 @@ Records are kept under readable keys: `profile~alice@AsterMSP`, `conv~general`, 
 
 [server/ledger.ts](server/ledger.ts) follows each peer's blocks from block 0, and [server/decode.ts](server/decode.ts) unpacks them: the signer, the endorsers, the reads and writes, the validation result. The ledger panel is drawn from that, and so is the live update of the chat.
 
-On a company's own server the same code runs with five more files. [server/company.ts](server/company.ts) is sign-in, invitations and what an administrator can do. [server/accounts.ts](server/accounts.ts) keeps accounts and sessions: passwords as scrypt hashes, and links and cookies as hashes too. [server/wallet.ts](server/wallet.ts) locks each person's key with AES-256-GCM. [server/ca.ts](server/ca.ts) asks the company's certificate authority for a new person's certificate. [server/desk.ts](server/desk.ts) passes an administrator's request to share a workspace on to the node's agent, which holds the key that takes. Which way the app runs is decided once, in [server/config.ts](server/config.ts).
+On a company's own server the same code runs with five more files. [server/company.ts](server/company.ts) is sign-in, invitations and what an administrator can do. [server/accounts.ts](server/accounts.ts) keeps accounts and sessions: passwords as scrypt hashes, and links and cookies as hashes too. [server/wallet.ts](server/wallet.ts) locks each person's key with AES-256-GCM. [server/ca.ts](server/ca.ts) asks the company's certificate authority for a new person's certificate, and to revoke it when that person is removed. [server/desk.ts](server/desk.ts) passes an administrator's request to share a workspace on to the node's agent, which holds the key that takes. Which way the app runs is decided once, in [server/config.ts](server/config.ts).
 
 ## From the test-network tutorial to this network
 

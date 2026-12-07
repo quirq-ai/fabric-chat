@@ -14,6 +14,9 @@ export interface Profile {
   title: string;
   joinedAt: string;
   txId: string;
+  /** Set once the person's company has said they left. Workspaces on rules 2 only. */
+  leftAt?: string;
+  leftBy?: string;
 }
 
 export interface Conversation {
@@ -105,6 +108,49 @@ export function join(me: Identity, workspace: WorkspaceConfig, profile: { name: 
   return submit<Profile>(me, workspace.channel, "Join", { args: [JSON.stringify(profile)] });
 }
 
+/** Says in a workspace's directory that one of the signer's own company's people has left. The workspace must run rules 2. */
+export function removeFromDirectory(me: Identity, workspace: WorkspaceConfig, id: string): Promise<Written<Profile>> {
+  return submit<Profile>(me, workspace.channel, "Remove", { args: [JSON.stringify({ id })] });
+}
+
+/* ---------------------------------------------------------------- the companies on a workspace */
+
+/** A change to the companies on a workspace, put before the others. The workspace must run rules 2. */
+export interface Proposal {
+  id: string;
+  kind: "add" | "remove";
+  /** The company to add or remove. */
+  company: string;
+  name: string;
+  /** For add: the new company's card, as JSON text. */
+  card?: string;
+  /** The change as Fabric understands it, with the signatures gathered so far, base64. */
+  update: string;
+  /** The companies that have signed, in the order they did. */
+  approvals: string[];
+  by: string;
+  at: string;
+  status: "open" | "done" | "withdrawn";
+  closedAt?: string;
+  txId: string;
+}
+
+export function proposals(me: Identity, workspace: WorkspaceConfig): Promise<Proposal[]> {
+  return evaluate<Proposal[]>(me, workspace.channel, "Proposals");
+}
+
+export function propose(me: Identity, workspace: WorkspaceConfig, details: { kind: string; company: string; name: string; card: string; update: string }): Promise<Written<Proposal>> {
+  return submit<Proposal>(me, workspace.channel, "Propose", { args: [JSON.stringify(details)] });
+}
+
+export function approveProposal(me: Identity, workspace: WorkspaceConfig, id: string, update: string): Promise<Written<Proposal>> {
+  return submit<Proposal>(me, workspace.channel, "Approve", { args: [JSON.stringify({ id, update })] });
+}
+
+export function closeProposal(me: Identity, workspace: WorkspaceConfig, id: string, outcome: "done" | "withdrawn"): Promise<Written<Proposal>> {
+  return submit<Proposal>(me, workspace.channel, "Close", { args: [JSON.stringify({ id, outcome })] });
+}
+
 /* ---------------------------------------------------------------- conversations */
 
 export interface Overview {
@@ -137,6 +183,20 @@ export function place(workspace: WorkspaceConfig, memberIds: string[]): Scope {
   return fits.reduce((best, scope) => (smaller(scope, best) ? scope : best));
 }
 
+/**
+ * Refuses people who are not in the workspace's directory, and people whose company has said they
+ * left. In the open part of a workspace the chaincode checks this too. In a private conversation
+ * it cannot: looking a person up there would show every company who was being added.
+ */
+async function present(me: Identity, workspace: WorkspaceConfig, ids: string[]): Promise<void> {
+  const people = new Map((await directory(me, workspace)).map((p) => [p.id, p]));
+  for (const id of ids) {
+    const person = people.get(id);
+    if (!person) throw new ChatError(404, "CHAT_UNKNOWN_USER", `${id} has not joined this workspace.`);
+    if (person.leftAt) throw new ChatError(403, "CHAT_LEFT", `${person.name} has left this workspace.`);
+  }
+}
+
 export interface NewConversation {
   kind: "channel" | "dm";
   name?: string;
@@ -153,9 +213,7 @@ export async function createConversation(
   input: NewConversation,
 ): Promise<{ conversation: Conversation; receipt: Receipt | null; scope: Scope }> {
   const others = [...new Set(input.members ?? [])].filter((id) => id !== me.id);
-  const known = new Set((await directory(me, workspace)).map((p) => p.id));
-  const stranger = others.find((id) => !known.has(id));
-  if (stranger) throw new ChatError(404, "CHAT_UNKNOWN_USER", `${stranger} has not joined this workspace.`);
+  await present(me, workspace, others);
 
   // A conversation just made has had no message yet: its making counts as its last activity.
   const fresh = (made: Conversation): Conversation => ({ ...unsalted(made), lastAt: made.createdAt, lastBy: made.createdBy, lastMsg: "" });
@@ -176,7 +234,8 @@ export async function createConversation(
   return { conversation: fresh(done.result), receipt: done.receipt, scope };
 }
 
-export function addMembers(me: Identity, workspace: WorkspaceConfig, scope: string, convId: string, members: string[]): Promise<Written<Conversation>> {
+export async function addMembers(me: Identity, workspace: WorkspaceConfig, scope: string, convId: string, members: string[]): Promise<Written<Conversation>> {
+  await present(me, workspace, members);
   return write<Conversation>(me, workspace, scope, "AddMembers", { convId, members });
 }
 

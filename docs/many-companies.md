@@ -20,12 +20,12 @@ In Fabric's own words: a company is an organisation, a workspace is a channel, a
 | 1. One company, properly | A company launches on its own server and its people sign in | **Built**, and tested on 12 November 2026 |
 | 2. Connect two | Two or more companies share a workspace from inside the app | **Built**, and tested on 13 November 2026, on one machine |
 | 3. Two real servers | The same over the internet, with HTTPS and backups | **Built**, and tested on 13 November 2026 on a stand-in for two servers. Not yet run on two real ones |
-| 4. Living with it | Removing a person, new versions of the rules, a third company joining | Not started |
+| 4. Living with it | Removing a person, new versions of the rules, a company joining a workspace that exists, a company leaving | **Built**, and tested on 14 November 2026, between companies on one machine |
 | 5. Hardening | Keys off the server, monitoring, an outside review | Not started |
 
 ## What was tested for this guide
 
-Each line below was run on 12 or 13 November 2026. The first five were run in a throwaway copy of the project, with the scripts in [lab/](lab/). The next six test step 1 as it is built, the nine after them step 2, and the last twelve step 3. Step 3 was tested on a stand-in for the internet, described under the table, apart from two lines that ran on GitHub's own machines.
+Each line below was run between 12 and 14 November 2026. The first five were run in a throwaway copy of the project, with the scripts in [lab/](lab/). The next six test step 1 as it is built, the nine after them step 2, the twelve after those step 3, and the last fourteen step 4. Step 3 was tested on a stand-in for the internet, described under the table, apart from two lines that ran on GitHub's own machines.
 
 | Claim | What was run | Result |
 | --- | --- | --- |
@@ -61,15 +61,33 @@ Each line below was run on 12 or 13 November 2026. The first five were run in a 
 | A restore is honest about what a company kept to itself | Inside the shared workspace Aster's people had a channel of their own. After the backup one message was written there and one was edited. Then the server was lost and restored | The channel came back as it was at the backup and took new messages. The message that had been edited showed its old words, could no longer be changed, and the app said why. The shared workspace was whole again within seconds |
 | A bad restore does no harm | The wrong passphrase, a copy with one byte changed, a copy cut short, and a `company.json` for another company | Each was refused, and the server was left empty |
 | Running companies move to a new release | `npm run test:upgrade`: two companies sharing a workspace, started with release 0.2.0's files and images, then given 0.3.0's one after the other. 20 checks | Each moved in 19 to 22 seconds. People stayed signed in and nothing was lost. In between, the two kept talking with one on each release, because the chat's rules were the same in both. The new files with the old release, and the old files with the new one, were each refused in plain words |
+| A person is removed for good | `npm run test:company`, now 105 checks. A person was added, wrote a message, and was removed. A copy of her key, taken beforehand, was then tried straight against the ledger, past the app | Removed in 2.1 seconds. Her session, her password and her link stopped working, and her key was gone from the server. The ledger itself refused the copy of her key. What she wrote stayed, and her handle could not be given out again |
+| A removed person is refused by every company | North removed a person who was on two shared workspaces. A copy of his key was tried through South's node and through Third Coast's | Both refused it, 5 seconds after North's administrator clicked. Both companies' people saw that he had left, and could no longer add him to a conversation |
+| A person is removed while another company is away | South's node was stopped. North then removed a person who was on two workspaces shared with South | She was locked out at once, her certificate revoked and her key destroyed. North's page listed the two workspaces as still to be told. When South's node returned, North's server finished by itself 10 seconds later, and South's node refused a copy of her key |
+| A company joins a workspace that already exists | North proposed adding Third Coast to its workspace with South. South agreed. Third Coast accepted the invitation | Added once both had agreed. Third Coast's node caught up in 10 seconds, and its people read everything said in the open channels before it came, but not what North's people had said among themselves. An invitation whose cards did not match the workspace's rules was refused |
+| A proposal can be withdrawn | South proposed removing Third Coast. North tried to withdraw it, South withdrew it, and North then tried to agree to it | Only South could withdraw it. Afterwards nobody could agree to it, every company saw it as withdrawn, and nothing had changed |
+| A company leaves, and one is removed | Third Coast proposed leaving a workspace of three, and North agreed. On another workspace South proposed removing Third Coast, and North agreed | Each took effect with two of three, the second without Third Coast's consent. The workspace disappeared for Third Coast's people 30 to 34 seconds later and stayed gone. The two that remained carried on |
+| A company is taken back | South and North took Third Coast back on the workspace it had been removed from. In the meantime Third Coast had removed one of its own people | Before Third Coast had even accepted, South's node refused a copy of that person's key: the list of revoked certificates had come with Third Coast's card. Third Coast accepted, its node read on from where it had stopped in 4 seconds, and its people read what had been said while it was away |
+| A workspace made after a removal refuses the removed | South started a new workspace from North's card, after North had removed two people | Its first block already held North's list. A copy of the key of someone North had removed long before could not even join the new workspace's directory |
+| A card that does not add up costs nothing | A card whose orderer certificate was not signed under its root certificate, and one carrying another company's list of revoked certificates. Each was pasted, used to start a workspace, or put in a proposal | Refused each time, with the reason. The node still held every card it had held before. `npm run test:companies` is now 115 checks |
+| Ten minutes off, then back | A company left a workspace of three and stayed off for ten minutes while the other two went on writing. Then they added it again | It stayed off the whole time. Its peer asked the others for new blocks once a minute and was turned away each time. Added again, it was ready 2 seconds after accepting, and its people read the ten minutes they had missed |
+| The new pages work in a browser | Three administrators in Edge: remove a person, add a company, agree, hand over the invitation, leave, take the company back, remove it. 55 checks, on a desktop and on a phone | All passed. Removing a person took 3.4 seconds. The ledger panel said each step in words, and no browser's console showed an error |
+| A workspace moves to newer rules only when everyone is ready | `npm run test:upgrade`: two companies sharing a workspace on release 0.3.0, moved to 0.4.0 one after the other. 29 checks | Each moved in 27 to 28 seconds. The first one's own workspace went to rules 2 at once. The shared one stayed on rules 1, with the two companies still talking, until the second had moved too, and went to rules 2 by itself four seconds later. A person removed in between was refused everywhere at once |
+| The three-company sandbox works with the new rules | Its 45 end-to-end checks and the 27 checks of its browser walk, on a copy running the step 4 code | All passed |
+| Step 3 still holds on the new release | `npm run test:servers` with release 0.4.0: two companies on two stand-in servers, 59 checks | All passed: launch from a registry, HTTPS, a shared workspace, a restart, a backup and a restore |
 
 **The stand-in for the internet.** Step 3 needs two servers, and one computer was at hand. So each company's server was a container running a Docker of its own, at an address of its own, holding nothing but Docker. Around them ran a name server that knew each company's three names, a registry holding the released images, a certificate authority, and a machine belonging to nobody, to see which ports were open. The two servers shared nothing but that network: each reached the other only by name, and only through a port the other had opened. `scripts/rig.mjs` builds it.
+
+**A Docker that slipped.** The step 4 lines were run on 14 November on a computer that had just slept for seven hours. Its Docker Desktop then failed a request now and then with an empty error, and sometimes hung when asked to stop a container. The checks therefore give such a command again, and say at the end of each run how often they had to: between no times and three times a run. Nothing in a company's own containers was affected.
 
 Not run yet:
 
 - Two real servers on different networks. Everything above ran on one computer, except the two lines that ran on GitHub's machines: one company at a time, never two connected. Step 3's servers were separate Dockers with separate addresses, which is as near as one computer gets.
 - Let's Encrypt itself. The certificates came from its test server, by the same protocol. The real one needs a public name.
 - A restore in a workspace of three while the other two carry on writing.
-- Adding a company to a shared workspace that already exists. Removing a person.
+- Step 4 between two servers. It ran between companies on one machine, each with its own keys and its own Docker project.
+- A workspace of two losing one of its companies.
+- A company taken back after days. The longest it was off in testing is ten minutes.
 
 ## What each company runs
 
@@ -116,7 +134,7 @@ As the template comes, the chat answers over plain HTTP on the machine itself an
 - **The first administrator is named in `company.json`.** `./chat up` prints their link. An administrator can make others, and whoever runs the server can let a locked-out administrator back in with `./chat admin-link`.
 - **The person's key stays on the company's server**, locked with a key kept in a separate volume. As with company email, this means whoever runs the server could act as any of its people. Keeping keys on people's own devices is a later step.
 
-Still to build: removing a person, and signing in through a company's existing single sign-on.
+An administrator can remove a person too: see "Living with it". Still to build: signing in through a company's existing single sign-on.
 
 ## Put it on the internet
 
@@ -151,7 +169,7 @@ An administrator opens **Other companies** in the app.
 
 ![An administrator pastes another company's card and sees who it is from](screens/companies-start.png)
 
-1. **Swap cards.** Each administrator copies their company's card and sends it to the other, by email or any other way. A card holds the company's name, its ID, its root certificate and where its nodes are. Nothing in it is secret.
+1. **Swap cards.** Each administrator copies their company's card and sends it to the other, by email or any other way. A card holds the company's name, its ID, its root certificate and where its nodes are. Once the company has removed someone, it holds its list of revoked certificates too. Nothing in it is secret.
 2. **One of them starts the workspace.** They give it a name and paste the other's card. Their node builds the new ledger's first block from the two cards, joins it, and hands back an invitation: that block, with both cards.
 3. **The other accepts.** Their node first works out for itself what the block should say for those cards, and joins only if the block says exactly that.
 4. **The nodes agree on the rules by themselves.** Each company approves the chat's rules for itself, and one of them commits once more than half have. Nobody clicks again. In the tests the workspace was ready 8 to 15 seconds after the accept.
@@ -170,9 +188,8 @@ The shared workspace then appears at the left edge of the chat for everyone at b
 - **Each company keeps a full copy** of every open channel and of every conversation its own people are in. Deleting a message blanks it, but cannot take it out of the copy the other company already holds. A conversation among your own people only stays on your node, and the others receive hashes.
 - **Three or more companies.** Paste several cards when starting the workspace, and send every company the same invitation. It is usable once more than half have accepted, and a company that accepts later catches up on what was said.
 
-What is not built:
+The companies on a workspace can change later: see "Living with it". What is not built:
 
-- **Changing who is on a workspace.** The companies are fixed when it is started, and none can leave. Start a new workspace instead.
 - **A private store for two companies out of three.** In a workspace of three or more, a conversation among people of two of the companies is kept by all of them, and the app says so before it is created. The sandbox can keep such a conversation between the two, in a store named by joining their IDs with a dash. A domain name may contain a dash, so that name needs a new rule first.
 
 Four traps were found on the way. All four are fixed.
@@ -195,6 +212,50 @@ Four traps were found on the way. All four are fixed.
 - **What a company kept to itself does not.** That is its own workspace, and any conversation among its own people only, even inside a shared workspace. What was said there after the backup was held by no other server and is gone. A message there that was edited after the backup shows its old words and can no longer be changed: the app says so. Back up as often as you can bear to lose.
 - **Restore once, onto one server.** Two servers running as the same company would each sign in its name.
 
+## Living with it
+
+Step 4 is what a company needs after the first day: people leave, the software moves on, and the companies on a workspace change. The [runbook](../node-template/README.md) says which buttons to press. This is what happens underneath.
+
+**A person leaves.** An administrator removes them in the app.
+
+![Before removing a person, the administrator is told what it means](screens/company-remove.png)
+
+- **Locked out at once.** The account is closed: no session, no password, no link.
+- **Revoked and destroyed.** The company's certificate authority revokes their certificate, and the server deletes their key.
+- **Every workspace told.** A certificate authority that revokes a certificate changes nothing on a ledger by itself: every node goes by what the workspace's own rules say. So the company's node writes its list of revoked certificates into the rules of each workspace it is on. A company may change that part by itself, because it is its own entry. From the block that holds it, every company's node refuses the certificate.
+- **A workspace joined later is told from the start.** The list travels with the company's card. The rules of a workspace the company is put on then name its revoked certificates from the first block, before the company's own node has done anything. A list counts only if the company's own authority signed it.
+- **The record stays.** What they wrote keeps their name. The directory says when they left, and their handle is never given to anybody else.
+
+**The rules move on.** The chat's rules are numbered, and a workspace runs one number at a time.
+
+- **A release runs the newest rules it knows and the ones before.** Release 0.4.0 runs rules 2 and rules 1, each in a container of its own.
+- **A company's own workspace moves when its server does.**
+- **A shared workspace moves when every company on it is ready.** Each node says so for itself, as soon as it runs a release that knows the newer rules. The node that makes it everyone puts them in force.
+- **Until then nothing breaks.** Companies on the old release and on the new one compute the same results under the old rules, so they keep talking.
+
+**One company more, or one fewer.** Who is on a workspace is written in its rules, and Fabric changes those when more than half of the companies' administrators have signed.
+
+![Another company's administrator finds the proposal and can agree to it. The ledger panel beside it says in words what has happened so far](screens/companies-proposal.png)
+
+- **A proposal lives on the workspace's own ledger.** One company's node writes the change down and signs it. The others see it in their own apps, with nothing sent by hand.
+- **Each node checks before it signs.** It works out for itself what the change should be for that company's card, and signs only if the proposal carries exactly that.
+- **The new company gets an invitation**, as in "Talk to another company", except that it carries the workspace's rules as they stand now. Its node joins only if those rules name exactly the companies on the invitation's cards.
+- **It then holds the whole history** of the open channels. That cannot be undone, which is why the others must agree first.
+- **Leaving is the same change in reverse**, and so is removing a company that has gone silent. It needs more than half of the companies, not the consent of the one concerned.
+- **A company that left can be taken back.** It is proposed and agreed like any other, and accepts a new invitation. Its node kept the copy it had, so it reads on from where it stopped.
+- **The ledger panel says each of these in words**: who proposed what, who agreed, which companies' administrators signed the change, and which company wrote its list of revoked certificates into the rules.
+
+Eight traps were found on the way. All eight are handled.
+
+- **A node that is voted off is not told.** That is how Raft works: the others stop talking to it, and its own orderer goes on holding the old rules, for up to ten minutes by Fabric's defaults. So a node asks the other companies' orderers who is on the workspace, not only its own. Once they have turned it away three times running, it knows it has left.
+- **A node that has left still answers from its old copy.** Its peer holds the workspace as it was, and asked about it, replies as if nothing had happened. The first build asked, and the workspace came back for that company's people four seconds after it had left. Only the walk through the pages showed it. A node now never asks its own peer about a workspace it has left, and a company that is taken back counts as ready only when its peer has read past the rules it was invited under.
+- **A peer that is turned away asks again less and less often**, up to an hour apart by Fabric's default. A company taken back after a few days would have waited up to an hour for its node to notice. The template stops the pauses growing at one minute.
+- **An orderer takes a change before the orderers have agreed on it.** With too few of them running they never do, yet the one that took it had already said yes. The first build then reported a workspace as told about a revoked certificate when it was not. A node now counts a workspace as told only once it has read the list back from that workspace's rules.
+- **A note written just after a change can be turned down.** When a company's agreement is the one that carries a change, the app writes that agreement on the ledger a moment later. For that moment the peers still choose endorsers from the old list of companies, and a note that a company just taken off helped to endorse is rejected by every peer. The change itself is in force. The app now tries the note again a few times, and the list of proposals closes a finished one whenever anyone looks.
+- **A script that checks a card must not carry on when the check fails.** The node's agent is a shell script, and in one place the shell did not stop at a card that failed its check. It went on with no company ID, and cleared the folder of every card the node knew. A test with a forged card found it. Release 0.3.0 has the same fault, and its page lets such a card through. Tried on two companies running 0.3.0: starting a workspace with a card that does not add up was refused with an error that explained nothing, and the node was left knowing only a half-made entry for that card. The workspaces it already shared went on working, and the next `./chat up` put its own card back. From 0.4.0 the node checks a card as it is pasted, refuses one that does not add up with the reason, and keeps every card it held.
+- **Rules that run as a service can be swapped without anyone agreeing.** Fabric knows where a company's rules container is, not what is in it. What keeps companies honest is that their results must match. So rules 1 are kept exactly as release 0.3.0 ran them, in a folder that is never edited, and a workspace changes rules only through Fabric's own approvals.
+- **Only the certificate authority's own administrator may list what is revoked.** The app's own identity may revoke a person's certificate but not ask for the list. The node's agent fetches it.
+
 ## What had to change in the code
 
 | | In the sandbox | On a company's own server | Status |
@@ -202,19 +263,21 @@ Four traps were found on the way. All four are fixed.
 | Keys | One run makes every company's keys on one machine | Each company makes its own on its own server. Only its card leaves it | Done |
 | Node certificates | `cryptogen`, Fabric's test tool | Issued by the company's own certificate authority | Done. The root key is on the server, not yet kept offline (step 5) |
 | Settings | `network.json` lists every company and every workspace | `company.json` describes one company | Done |
-| Workspaces | Fixed when the network starts | A home workspace at launch. Shared ones by invite and accept | Done. The companies on a shared workspace cannot be changed afterwards |
+| Workspaces | Fixed when the network starts | A home workspace at launch. Shared ones by invite and accept | Done. A company is added or removed later when more than half of the companies agree |
 | Links between orderers | The same port as everything else | A second port that insists on certificates | Done |
 | App server | Plays all three companies, with no sign-in, and holds everyone's keys in plain files | One company. Real sign-in. Keys locked on disk. An administrator role | Done, with passwords. Single sign-on is later |
 | "Who holds this message" | Asks every company's peer | Asks your own peer. For the other companies it says what Fabric's rules make true, and that their peers were not asked | Done |
 | The chat's rules | Built on the spot by `net:up` | A released image. The same version at every company in a workspace | Done. Release 0.3.0 is public on GitHub's container registry, and `./chat up` downloads it |
 | How people reach the chat | A port of the laptop, over plain HTTP | HTTPS, through a proxy that gets and renews its own certificate | Done. Tested with Let's Encrypt's test server, not with Let's Encrypt itself |
 | How nodes reach each other | One Docker network on one machine | By name, through three ports the company opens | Done, on a stand-in for two servers |
-| Backups | None. `net:down` removes everything | One locked file, and a restore on an empty server | Done. Mending a message that was edited after the backup needs a change to the chat's rules: step 4 |
-| Moving to a new release | Start again | Replace two files, change one line, run `./chat up` | Done, from 0.2.0 to 0.3.0, for a release that leaves the chat's rules as they are. Moving the rules themselves is step 4 |
+| Backups | None. `net:down` removes everything | One locked file, and a restore on an empty server | Done. Mending a message that was edited after the backup is not built |
+| Moving to a new release | Start again | Replace two files, change one line, run `./chat up` | Done, from 0.3.0 to 0.4.0, a release that brings new rules. A shared workspace moves to them once every company on it runs the new release |
+| People who leave | Stay for ever | An administrator removes them: the account is closed, the certificate revoked, the key destroyed, and every workspace told | Done |
+| The chat's rules over time | One set | Numbered. A release runs the newest set and the one before it | Done, for rules 1 and 2 |
 | Company IDs | `AsterMSP`, letters and digits only | A domain name the company owns | Done |
 | A private store for two of three companies | Named by joining the two IDs with a dash | Needs a naming rule that works for domain names | Not built |
 
-The chat's rules barely changed: they now accept a domain name as a company's ID. The sandbox runs the same rules.
+The chat's rules changed twice. For step 1 they learned to accept a domain name as a company's ID. For step 4 they became rules 2: they say their own number, a company can say that one of its people has left, and the companies on a workspace can propose and agree to add or remove a company. The sandbox runs the newest rules.
 
 ## The GitHub repositories
 
@@ -251,19 +314,22 @@ Where the folders are today:
 | 1. One company, properly | `company.json`, `chat up`, the app for one company with real sign-in, the home workspace | A new company on a clean machine is chatting among its own people within ten minutes | Built. From an empty folder to the first administrator's link took 24 to 26 seconds, on the machine the images were built on. Not yet tried on a second machine |
 | 2. Connect two | Cards, invite and accept as buttons in the app. Three companies that were each set up separately share workspaces | The lab's result, reached by clicking rather than by script | Built, on one machine. `npm run test:companies` launches three separate companies and connects them. The teaching sandbox is still the older three-in-one network |
 | 3. Two real servers | Published images, the node's ports opened, real names, HTTPS, firewall rules, backups | Two companies on different networks exchange messages over the internet | Built, and proven on a stand-in: two Dockers with their own addresses on one computer, 59 checks in `npm run test:servers`. The images are public on GitHub's registry. The last step is yours to give: two real servers, and three names for each |
-| 4. Living with it | Removing a person, moving every company to a new version of the rules, adding a company to an existing workspace | Each has been done once, start to finish, in the sandbox | |
+| 4. Living with it | Removing a person, moving every company to a new version of the rules, adding a company to an existing workspace | Each has been done once, start to finish, in the sandbox | Built. Each was done start to finish between companies launched from the template on one machine: `npm run test:company`, `test:companies` and `test:upgrade`. Leaving a workspace was added. Mending a message that was edited after a backup was left out |
 | 5. Hardening | Keys in a hardware module or on people's devices, the certificate authority's key offline, monitoring | Someone outside the team has reviewed it | |
 
 ## Decisions
 
-Seven of these are decided. Two are still open in part: the name, and who may reach a node's ports.
+Ten of these are decided. Two are still open in part: the name, and who may reach a node's ports.
 
 1. **Company IDs: a domain name the company owns.** Decided, and built.
 2. **How people sign in: passwords for now.** Each person chooses their own from a one-time link. The company's existing single sign-on can come later.
 3. **Where it runs: Docker Compose on one server per company.** Decided, and built. Kubernetes can wait.
 4. **A name, a licence, and whether the code is public.** The code is public: both repositories have been since November 2026. Public code lets another company see exactly what it is being asked to run. The licence is MIT: anyone may use, change and pass on the code, as long as the copyright notice stays with it. The name is still open.
-5. **Who can join a shared workspace: the companies named when it is started, and no changes afterwards.** Decided, and built. Adding or removing a company later is step 4.
+5. **Who is on a shared workspace: the companies named when it is started, and after that whoever more than half of them agree to add or remove.** Decided, and built. It is what Fabric's own rules for a channel say. A company can be removed without its consent, and that is deliberate: a workspace must be able to part with a company that has gone silent.
 6. **HTTPS: a proxy on the same server that gets its certificate from Let's Encrypt.** Decided, and built. One line in `company.json` and no certificate to buy or renew by hand.
 7. **Backups: one file, locked with a passphrase, made by hand or on a schedule.** Decided, and built. Sending it off the server is left to the company.
 8. **Where the images are published: GitHub's container registry under `quirq-ai`, public.** Decided, and done for release 0.3.0. Any company downloads them without an account. They are built for Intel and AMD processors only.
 9. **Who may reach a node's ports: anyone, or only known partners.** Still open. Today they are open to anyone and guarded by certificates and signatures, as Fabric intends. A company that wants more limits them at its provider's firewall, to the addresses of the companies it shares a workspace with.
+10. **A shared workspace moves to newer rules when every company on it is ready.** Decided, and built. Fabric would let more than half force the move. Waiting for everyone means no company is shut out of a workspace by another company's timetable. The price is that one company that never moves holds the others on the old rules.
+11. **Removing a person cannot be undone, and a handle is one person's for good.** Decided, and built. What a person wrote keeps their name, so that name must never come to mean somebody else.
+12. **A company speaks for its own people.** Decided, and built. The chat's rules let anyone at a company say that a colleague has left. The app lets only an administrator. That matches where the trust already is: whoever runs a company's server can sign as any of its people.

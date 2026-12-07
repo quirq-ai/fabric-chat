@@ -34,6 +34,13 @@ const (
 	keyHead     = "head~"    // head~general
 	keyMessage  = "msg~"     // msg~general~1763000000000-1a2b3c4d
 	keyReaction = "react~"   // react~general~1763000000000-1a2b3c4d~thumbsup~alice@AsterMSP
+	keyProposal = "proposal~" // proposal~p-1a2b3c4d5e6f7a8b
+)
+
+// How much of a company's card and of a signed change to the channel's rules a proposal may hold.
+const (
+	maxCard   = 20_000
+	maxUpdate = 400_000
 )
 
 var (
@@ -47,6 +54,7 @@ var (
 	convRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
 	msgRe      = regexp.MustCompile(`^[0-9]{13}-[0-9a-f]{8}$`)
 	emojiRe    = regexp.MustCompile(`^[a-z0-9_+-]{1,24}$`)
+	proposalRe = regexp.MustCompile(`^p-[0-9a-f]{16}$`)
 )
 
 // Profile is one person's entry in a workspace's directory. The ID comes from their certificate:
@@ -60,6 +68,31 @@ type Profile struct {
 	Title    string `json:"title"`
 	JoinedAt string `json:"joinedAt"`
 	TxID     string `json:"txId"`
+	// Set when the person's company says they have left. The entry stays for good, so that what
+	// they wrote keeps its author and their handle is never given to somebody else.
+	LeftAt string `json:"leftAt,omitempty"`
+	LeftBy string `json:"leftBy,omitempty"`
+}
+
+// Proposal is a change to the companies on a workspace, put before the others: one more company,
+// or one fewer. Update is the change as Fabric understands it, a request to rewrite the channel's
+// own rules, with the signatures of the companies that have agreed so far. The chaincode only
+// keeps it. Whether enough companies signed is decided by Fabric, when the request is handed to
+// the orderers.
+type Proposal struct {
+	DocType   string   `json:"docType"`
+	ID        string   `json:"id"`
+	Kind      string   `json:"kind"`    // add or remove
+	Company   string   `json:"company"` // the company to add or remove
+	Name      string   `json:"name"`
+	Card      string   `json:"card,omitempty"` // for add: the new company's card, which holds nothing secret
+	Update    string   `json:"update"`
+	Approvals []string `json:"approvals"` // the companies that have signed, in the order they did
+	By        string   `json:"by"`
+	At        string   `json:"at"`
+	Status    string   `json:"status"` // open, done or withdrawn
+	ClosedAt  string   `json:"closedAt,omitempty"`
+	TxID      string   `json:"txId"`
 }
 
 // Conversation is a channel or a direct message.

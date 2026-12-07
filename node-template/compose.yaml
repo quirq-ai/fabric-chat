@@ -3,7 +3,7 @@
 # Start it with ./chat up, which checks company.json and writes the .env file read below.
 # The parts start in this order:
 #
-#   prepare  ->  ca  ->  init  ->  couchdb, peer, orderer, chaincode  ->  setup  ->  app  ->  proxy
+#   prepare  ->  ca  ->  init  ->  couchdb, peer, orderer, chaincode, rules2  ->  setup  ->  app  ->  proxy
 #
 # prepare, init and setup each run for a few seconds and stop. The others stay up.
 # ./chat runs them one at a time and checks each before the next. Use it rather than
@@ -92,6 +92,10 @@ services:
       # supply it. Fabric would wait a minute at each one before going on. Three seconds is enough
       # to learn that nobody has it.
       - CORE_PEER_GOSSIP_PVTDATA_PULLRETRYTHRESHOLD=3s
+      # When no orderer will hand this peer a workspace's blocks, it asks again after a pause that
+      # grows each time, up to an hour by Fabric's default. Here it stops growing at a minute, so a
+      # company that was taken off a workspace and is added again later is caught up within that.
+      - CORE_PEER_DELIVERYCLIENT_RECONNECTBACKOFFTHRESHOLD=60s
       - CORE_PEER_LOCALMSPID=${COMPANY_ID}
       - CORE_PEER_MSPCONFIGPATH=/node/peer/msp
       - CORE_PEER_TLS_ENABLED=true
@@ -165,16 +169,34 @@ services:
       default:
         aliases: ["${ORDERER_HOST}"]
 
-  # The chat's rules: the same program at every company in a workspace.
+  # The chat's rules: the same program at every company in a workspace. The rules are numbered, and
+  # a workspace runs one number at a time. This release knows two, each in a container of its own.
+  #
+  # Rules 1, exactly as release 0.3.0 ran them. A workspace that was started under them keeps
+  # running them until every company on it runs a release that knows rules 2.
   chaincode:
     image: ${IMAGES}-chaincode:${RELEASE}
     restart: unless-stopped
     depends_on:
       init: { condition: service_completed_successfully }
+    entrypoint: ["/usr/local/bin/chat-1"]
     environment:
       - CHAINCODE_SERVER_ADDRESS=0.0.0.0:9999
       # The ID the peer was given when the package was installed.
       - CHAINCODE_ID_FILE=/rules/package.id
+    volumes:
+      - rules:/rules:ro
+
+  # Rules 2: what a new workspace starts with, and what an older one moves to.
+  rules2:
+    image: ${IMAGES}-chaincode:${RELEASE}
+    restart: unless-stopped
+    depends_on:
+      init: { condition: service_completed_successfully }
+    entrypoint: ["/usr/local/bin/chat-2"]
+    environment:
+      - CHAINCODE_SERVER_ADDRESS=0.0.0.0:9999
+      - CHAINCODE_ID_FILE=/rules/package-2.id
     volumes:
       - rules:/rules:ro
 
@@ -186,6 +208,7 @@ services:
       peer: { condition: service_started }
       orderer: { condition: service_started }
       chaincode: { condition: service_started }
+      rules2: { condition: service_started }
     volumes:
       - ./company.json:/company/company.json:ro
       - node:/node:ro
@@ -264,7 +287,7 @@ volumes:
   ca: {}             # the company's root key and the register of everyone it has signed
   node: {}           # the nodes' own keys and certificates, and the passwords between them
   app: {}            # what the chat app may read: its two identities and the key that locks people's keys
-  rules: {}          # the ID of the chaincode package
+  rules: {}          # the ID of each chaincode package
   couchdb-config: {} # the state database's administrator
   couchdb: {}        # the state database
   peer: {}           # the ledger: every block of every workspace this company is on

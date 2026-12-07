@@ -7,7 +7,7 @@ import http from "node:http";
 import path from "node:path";
 import express from "express";
 import { api } from "./api";
-import { joinEveryone, startCompany } from "./company";
+import { finishRemovals, joinEveryone, startCompany } from "./company";
 import { ChatError, mode, network, root } from "./config";
 import { closeAll } from "./fabric";
 import { startFeeds, stopFeeds } from "./ledger";
@@ -65,6 +65,7 @@ async function main(): Promise<void> {
     setInterval(() => {
       startFeeds();
       joinEveryone();
+      finishRemovals();
     }, 3000).unref();
     // Inside its container the app listens on every interface. Docker decides who can reach it:
     // company.json's "listen" says which address of the server the port is published on.

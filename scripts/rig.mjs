@@ -14,8 +14,8 @@ import fs from "node:fs";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
-import { root, sleep, version } from "./lib.mjs";
+import { spawn } from "node:child_process";
+import { images, root, sleep, spawnDocker, version } from "./lib.mjs";
 
 export const NET = "fabric-chat-rig";
 const PREFIX = "10.77.0";
@@ -32,7 +32,7 @@ const { fabric } = JSON.parse(fs.readFileSync(path.join(root, "network.json"), "
 const BASE_IMAGES = [`hyperledger/fabric-peer:${fabric.version}`, `hyperledger/fabric-orderer:${fabric.version}`, `hyperledger/fabric-ca:${fabric.ca}`, `couchdb:${fabric.couchdb}`];
 
 export function run(args, options = {}) {
-  const result = spawnSync("docker", args, { encoding: "utf8", input: options.input, maxBuffer: 64 * 1024 * 1024 });
+  const result = spawnDocker(args, { input: options.input });
   if (result.error) throw result.error;
   if (result.status !== 0 && !options.allowFailure) {
     throw new Error(`docker ${args.slice(0, 5).join(" ")} failed:\n${(result.stderr || result.stdout).trim().split("\n").slice(-12).join("\n")}`);
@@ -66,8 +66,8 @@ export class Rig {
   /** The network, the name server, the registry, the certificate authority and the bystander. */
   start() {
     this.remove();
-    for (const image of [...Object.values(IMAGES), ...BASE_IMAGES, `fabric-chat-ctl:${version}`]) {
-      if (spawnSync("docker", ["image", "inspect", image], { encoding: "utf8" }).status !== 0) throw new Error(`The image ${image} is not on this machine. Get it with: ${image.startsWith("fabric-chat") ? "npm run images" : `docker pull ${image}`}`);
+    for (const image of [...Object.values(IMAGES), ...BASE_IMAGES, `${images}-ctl:${version}`]) {
+      if (spawnDocker(["image", "inspect", image]).status !== 0) throw new Error(`The image ${image} is not on this machine. Get it with: ${image.startsWith(`${images}-`) ? "npm run images" : `docker pull ${image}`}`);
     }
     run(["network", "create", "--subnet", `${PREFIX}.0/24`, NET]);
 
@@ -82,7 +82,7 @@ export class Rig {
     // The authority answers under a name of its own, like any site, so it needs a certificate for
     // that name. A server is told to trust the root this one is signed under ("https.root").
     const made = JSON.parse(
-      run(["run", "--rm", "--entrypoint", "sh", `fabric-chat-ctl:${version}`, "-c", [
+      run(["run", "--rm", "--entrypoint", "sh", `${images}-ctl:${version}`, "-c", [
         "cd /tmp",
         'openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout root.key -out root.pem -days 30 -subj "/CN=Rig test authority" -addext basicConstraints=critical,CA:TRUE 2>/dev/null',
         `openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout key.pem -out leaf.csr -subj "/CN=${AUTHORITY}" 2>/dev/null`,
@@ -153,7 +153,7 @@ export class Rig {
   /** Waits until a server's own Docker answers. */
   async dockerUp(name) {
     for (let i = 0; i < 90; i++) {
-      if (spawnSync("docker", ["exec", this.server(name).container, "docker", "info"], { encoding: "utf8" }).status === 0) return;
+      if (spawnDocker(["exec", this.server(name).container, "docker", "info"]).status === 0) return;
       await sleep(1000);
     }
     throw new Error(`Docker did not start on ${name}.`);
@@ -175,7 +175,7 @@ export class Rig {
 
   /** Whether a machine that belongs to nobody can open a connection to a name and port. */
   reaches(host, port) {
-    return spawnSync("docker", ["exec", "fc-bystander", "sh", "-c", `nc -w 3 ${host} ${port} </dev/null`], { encoding: "utf8" }).status === 0;
+    return spawnDocker(["exec", "fc-bystander", "sh", "-c", `nc -w 3 ${host} ${port} </dev/null`]).status === 0;
   }
 
   /** What a machine that belongs to nobody gets from plain HTTP. */

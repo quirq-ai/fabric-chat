@@ -15,7 +15,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 /** The agent answers one request at a time, so they are sent one at a time. */
 let line: Promise<unknown> = Promise.resolve();
 
-export function ask<T>(kind: "create" | "reach" | "inspect" | "accept" | "invitation", details: Record<string, unknown>, timeoutMs = 150_000): Promise<T> {
+export function ask<T>(kind: "create" | "card" | "reach" | "inspect" | "accept" | "invitation" | "revocations" | "propose" | "sign", details: Record<string, unknown>, timeoutMs = 150_000): Promise<T> {
   const turn = line.then(
     () => once<T>(kind, details, timeoutMs),
     () => once<T>(kind, details, timeoutMs),

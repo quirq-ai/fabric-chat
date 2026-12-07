@@ -13,13 +13,56 @@ export const tokenOf = (link) => new URL(link).searchParams.get("invite");
 /** Which template the chat script is, as it tells the images. */
 export const template = /^TEMPLATE=(\d+)$/m.exec(fs.readFileSync(path.join(root, "node-template", "chat"), "utf8"))[1];
 
+/**
+ * Docker Desktop's engine answers a request with an empty error now and then, above all after the
+ * computer has slept. That says nothing about the company under test, so the command is given
+ * again, up to three more times. Every command these checks give Docker is safe to give twice.
+ * Each time is noted, and engineNote() says so at the end of a check.
+ */
+export const askedAgain = [];
+export const engineSlipped = (text) => /request returned Internal Server Error for API route|failed to list workers: Unavailable/.test(text ?? "");
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** Runs the docker command and returns what spawnSync returns. */
+export function spawnDocker(args, options = {}) {
+  for (let attempt = 1; ; attempt++) {
+    const result = spawnSync("docker", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, ...options });
+    if (result.status === 0 || attempt === 4 || !engineSlipped(`${result.stderr ?? ""}${result.stdout ?? ""}`)) return result;
+    askedAgain.push(`docker ${args.slice(0, 4).join(" ")}`);
+    pause(3000);
+  }
+}
+
+/** One line for the end of a check, or nothing when Docker answered every time. */
+export function engineNote() {
+  if (askedAgain.length === 0) return "";
+  const what = [...new Set(askedAgain)].slice(0, 6).join("; ");
+  return `Docker's own engine failed ${askedAgain.length} request${askedAgain.length === 1 ? "" : "s"} on this machine with an empty error. Each was given again: ${what}`;
+}
+
 export function docker(args, options = {}) {
-  const result = spawnSync("docker", args, { encoding: "utf8", cwd: options.cwd, input: options.input, maxBuffer: 32 * 1024 * 1024 });
-  if (result.error) throw result.error;
+  const result = spawnDocker(args, { cwd: options.cwd, input: options.input, timeout: options.timeout });
+  if (result.error && !options.allowFailure) throw result.error;
   if (result.status !== 0 && !options.allowFailure) {
     throw new Error(`docker ${args.slice(0, 4).join(" ")} failed:\n${(result.stderr || result.stdout).trim().split("\n").slice(-12).join("\n")}`);
   }
-  return result.stdout;
+  return result.stdout ?? "";
+}
+
+/**
+ * Removes the containers of the company in a folder by force, without asking them to stop first.
+ * On a Docker that has just woken from sleep, asking can hang for good, and nothing that is
+ * thrown away needs a clean stop.
+ */
+export function discardContainers(dir) {
+  const mine = docker(["compose", "ps", "-aq"], { cwd: dir, allowFailure: true, timeout: 60_000 }).split("\n").filter(Boolean);
+  if (mine.length) docker(["rm", "-f", "-v", ...mine], { allowFailure: true, timeout: 180_000 });
+}
+
+/** Removes a throwaway company altogether: its containers, its volumes and its network. */
+export function discard(dir) {
+  discardContainers(dir);
+  docker(["compose", "down", "--volumes", "--remove-orphans"], { cwd: dir, allowFailure: true, timeout: 180_000 });
 }
 
 /** Counts checks, and prints each as it is made. */
@@ -112,7 +155,7 @@ export class Company {
     step("prepare");
     this.compose(["up", "-d", "--no-deps", "ca", "couchdb"]);
     step("init");
-    this.compose(["up", "-d", "--no-deps", "peer", "orderer", "chaincode"]);
+    this.compose(["up", "-d", "--no-deps", "peer", "orderer", "chaincode", "rules2"]);
     step("setup");
     this.compose(["up", "-d", "--no-deps", "agent", "app"]);
     if ((this.settings.https ?? "off") !== "off") this.compose(["up", "-d", "--no-deps", "proxy"]);
@@ -162,7 +205,7 @@ export class Company {
   }
 
   remove() {
-    this.compose(["down", "--volumes", "--remove-orphans"], { allowFailure: true });
+    discard(this.dir);
     fs.rmSync(this.dir, { recursive: true, force: true });
   }
 }

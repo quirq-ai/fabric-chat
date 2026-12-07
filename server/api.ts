@@ -100,7 +100,7 @@ function reachable(host: string, port: number): Promise<boolean> {
 let probedAt = 0;
 let probed: { kind: string; name: string; state: string }[] = [];
 
-/** This company's five nodes, and whether each answers. Asked at most every two seconds. */
+/** This company's six nodes, and whether each answers. Asked at most every two seconds. */
 async function companyNodes(): Promise<typeof probed> {
   if (Date.now() - probedAt < 2000) return probed;
   const org = network().orgs[0];
@@ -108,7 +108,9 @@ async function companyNodes(): Promise<typeof probed> {
     ["peer", org.peer.name, 7051],
     ["orderer", org.orderer, 7050],
     ["ca", org.ca, 7054],
-    ["chaincode", org.chaincode, 9999],
+    // The chat's rules run in a container for each set this release knows: the newest, and the one before.
+    ["rules 2", "rules2", 9999],
+    ["rules 1", org.chaincode, 9999],
     ["database", org.couchdb.name, 5984],
   ];
   probed = await Promise.all(nodes.map(async ([kind, name, port]) => ({ kind, name, state: (await reachable(name, port)) ? "running" : "not answering" })));
@@ -459,14 +461,14 @@ export function api(): Router {
     const beat = setInterval(() => res.write(": still here\n\n"), 20_000);
     // A workspace can appear while someone is signed in. Their page is told, asks again who it is,
     // and opens this stream afresh, now following the new workspace's blocks too.
-    let known = mine.map((w) => w.channel).join();
+    // The same goes for a workspace that gains or loses a company: who keeps what has changed.
+    const mark = (list: typeof mine) => list.map((w) => `${w.channel}:${w.orgs.join("+")}`).join();
+    let known = mark(mine);
     const watch = setInterval(() => {
-      const now = shown()
-        .map((w) => w.channel)
-        .join();
-      if (now === known) return;
-      known = now;
-      send("workspaces", { channels: now.split(",") });
+      const now = shown();
+      if (mark(now) === known) return;
+      known = mark(now);
+      send("workspaces", { channels: now.map((w) => w.channel) });
     }, 3000);
     req.on("close", () => {
       clearInterval(watch);

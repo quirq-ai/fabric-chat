@@ -248,14 +248,33 @@ func (s *session) announce(kind, convID, msgID string) error {
 	return nil
 }
 
-// joined refuses a caller who is not in the workspace's directory.
-func (s *session) joined() error {
-	raw, err := s.stub.GetState(keyProfile + s.me.ID)
+// profile reads one person's entry in the directory. It is nil for someone who never joined.
+func (s *session) profile(id string) (*Profile, error) {
+	raw, err := s.stub.GetState(keyProfile + id)
 	if err != nil {
-		return fail("CHAT_LEDGER", "could not read the directory")
+		return nil, fail("CHAT_LEDGER", "could not read the directory")
 	}
 	if raw == nil {
+		return nil, nil
+	}
+	var profile Profile
+	if err := json.Unmarshal(raw, &profile); err != nil {
+		return nil, fail("CHAT_LEDGER", "the directory entry of %s is not readable", id)
+	}
+	return &profile, nil
+}
+
+// joined refuses a caller who is not in the workspace's directory, or whose company has said they left.
+func (s *session) joined() error {
+	profile, err := s.profile(s.me.ID)
+	if err != nil {
+		return err
+	}
+	if profile == nil {
 		return fail("CHAT_NOT_JOINED", "%s has not joined this workspace", s.me.ID)
+	}
+	if profile.LeftAt != "" {
+		return fail("CHAT_LEFT", "%s has left this workspace", s.me.ID)
 	}
 	return nil
 }
@@ -320,12 +339,15 @@ func (s *session) members(list []string) ([]string, error) {
 		if !s.scope.private() && !seen[id] {
 			// Checked only in the public scope. In a private one this read would be recorded in the
 			// public part of the transaction, and show everyone who was being added.
-			raw, err := s.stub.GetState(keyProfile + id)
+			profile, err := s.profile(id)
 			if err != nil {
-				return nil, fail("CHAT_LEDGER", "could not read the directory")
+				return nil, err
 			}
-			if raw == nil {
+			if profile == nil {
 				return nil, fail("CHAT_UNKNOWN_USER", "%s has not joined this workspace", id)
+			}
+			if profile.LeftAt != "" {
+				return nil, fail("CHAT_LEFT", "%s has left this workspace", id)
 			}
 		}
 		seen[id] = true

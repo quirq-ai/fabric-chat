@@ -35,6 +35,17 @@ function client(args: string[]): Promise<{ ok: boolean; text: string }> {
 
 const lastLine = (text: string) => text.trim().split("\n").pop() ?? "";
 
+/**
+ * Has the company's CA revoke every certificate it signed for a person, and refuse to sign them
+ * another. The CA then lists those certificates as revoked. The node's agent hands that list to
+ * each workspace, which is what makes other companies' nodes refuse them.
+ */
+export async function revokePerson(handle: string): Promise<void> {
+  const { name, ca } = company();
+  const revoked = await client(["revoke", "-e", handle, "-r", "cessationofoperation", "-u", ca.url, "--home", registrarHome()]);
+  if (!revoked.ok) throw new ChatError(503, "CA_DOWN", `${owned(name)} certificate authority did not revoke the certificate of ${handle}: ${lastLine(revoked.text)}`);
+}
+
 /** Registers a person with the company's CA and collects their certificate. Returns it with the new key. */
 export async function enrolPerson(handle: string): Promise<{ certPem: string; keyPem: string }> {
   const { id, name, ca } = company();

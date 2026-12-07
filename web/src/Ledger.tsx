@@ -72,14 +72,60 @@ const VERBS: Record<string, string> = {
   React: "reacted to a message",
 };
 
-function describe(tx: TxView, chat: ChatCtx, net: Net): { who: string; did: string; scope: string } {
-  if (tx.type === "config") {
+/**
+ * What a change to the channel's own rules did. After the first block there are three kinds: a
+ * company wrote its list of revoked certificates into them, a company was added, or one was taken off.
+ * The server says how the rules stood before, since this page holds only the newest blocks.
+ */
+function describeRules(tx: TxView, chat: ChatCtx, net: Net): { who: string; did: string; scope: string } {
+  const now = tx.config;
+  const nameOf = (id: string) => net.orgOfMsp(id)?.name ?? now?.names?.[id] ?? id;
+  if (!now || now.first) {
     const founders = chat.workspace.orgs.length === 1 ? net.org(chat.workspace.orgs[0]).name : "The founding companies";
     return { who: founders, did: "set the channel's rules: who is on it, who orders it, and how that can change", scope: "" };
   }
+  const signers = now.signers.length ? listNames(now.signers.map(nameOf)) : "Its companies";
+  const before = now.before;
+  if (!before) return { who: signers, did: "changed the channel's rules", scope: "" };
+  const added = now.orgs.filter((id) => !before.orgs.includes(id));
+  const gone = before.orgs.filter((id) => !now.orgs.includes(id));
+  const lists = now.orgs.filter((id) => before.orgs.includes(id) && now.revoked[id] !== before.revoked[id]);
+  if (added.length > 0) return { who: signers, did: `added ${listNames(added.map(nameOf))} to the workspace: their administrators signed the change, and they are more than half of its companies`, scope: "" };
+  if (gone.length > 0) return { who: signers, did: `took ${listNames(gone.map(nameOf))} off the workspace: their administrators signed the change, and they are more than half of its companies`, scope: "" };
+  if (lists.length > 0) {
+    return { who: listNames(lists.map(nameOf)), did: `wrote ${lists.length === 1 ? "its" : "their"} list of revoked certificates into the channel's rules: from this block on, every company's node refuses them`, scope: "" };
+  }
+  return { who: signers, did: "changed the channel's rules", scope: "" };
+}
+
+/** One value from the JSON a call carries. A long document reaches the page cut short, so it is not parsed whole. */
+const fieldOf = (text: string | undefined, key: string) => new RegExp(`"${key}":"([^"\\\\]*)"`).exec(text ?? "")?.[1] ?? "";
+
+/** Calls that change who is in the workspace's directory or on the workspace. Each carries one JSON document and no scope. */
+function describeMembership(tx: TxView, chat: ChatCtx): string {
+  const details = tx.args[0];
+  if (tx.fn === "Remove") return `said that ${chat.nameOf(fieldOf(details, "id")) || "a colleague"} has left`;
+  // The server says what the proposal is about: the call that made it may be many blocks back.
+  const about = tx.about;
+  const say = (words: { add: string; leave: string; remove: string; unknown: string }) => (about ? words[about.change].replace("NAME", about.name) : words.unknown);
+  if (tx.fn === "Propose") {
+    return say({ add: "proposed adding NAME to the workspace", leave: "proposed that NAME leaves the workspace", remove: "proposed removing NAME from the workspace", unknown: "proposed a change to the workspace's companies" });
+  }
+  if (tx.fn === "Approve") {
+    return say({ add: "agreed to adding NAME", leave: "agreed that NAME leaves", remove: "agreed to removing NAME", unknown: "agreed to a proposed change to the workspace's companies" });
+  }
+  if (fieldOf(details, "outcome") === "withdrawn") {
+    return say({ add: "withdrew the proposal to add NAME", leave: "withdrew the proposal that NAME leaves", remove: "withdrew the proposal to remove NAME", unknown: "withdrew a proposal" });
+  }
+  return say({ add: "noted that NAME has been added", leave: "noted that NAME has left", remove: "noted that NAME has been removed", unknown: "noted that a proposal has taken effect" });
+}
+
+function describe(tx: TxView, chat: ChatCtx, net: Net): { who: string; did: string; scope: string } {
+  if (tx.type === "config") return describeRules(tx, chat, net);
   const org = tx.creator ? net.orgOfMsp(tx.creator.msp) : undefined;
   const isPerson = !!tx.creator && tx.creator.role === "client" && !tx.creator.name.includes("@");
   const who = isPerson ? chat.nameOf(`${tx.creator!.name}@${tx.creator!.msp}`) : org ? `${owned(org.name)} administrator` : "Someone";
+  if (tx.chaincode !== "_lifecycle" && ["Remove", "Propose", "Approve", "Close"].includes(tx.fn)) return { who, did: describeMembership(tx, chat), scope: "" };
   if (tx.chaincode === "_lifecycle") {
     if (tx.fn.startsWith("Approve")) return { who, did: "approved the chat chaincode on its company's behalf", scope: "" };
     if (tx.fn.startsWith("Commit")) {

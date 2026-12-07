@@ -17,8 +17,26 @@ COMPANIES="$NODE/companies"   # one folder per company whose card is known here.
 # The home workspace: a channel only this company is on.
 CHANNEL=home
 CC_NAME=chat
-CC_VERSION=1.0
-CC_SEQUENCE=1
+
+# The chat's rules are numbered. This release runs the newest rules it knows, and the ones before
+# them for a workspace whose companies have not all moved yet. Fabric records rules N as version
+# "N.0" of the chaincode, and counts each change of rules on a workspace as one more "sequence".
+RULES_OLDEST=1
+RULES_NEWEST=2
+
+rules_version() { echo "$1.0"; }
+# The number of the rules Fabric records as a version. Nothing for rules this release does not know.
+rules_of_version() {
+  local n="${1%.0}"
+  if [[ "$1" == *.0 ]] && [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge "$RULES_OLDEST" ] && [ "$n" -le "$RULES_NEWEST" ]; then
+    echo "$n"
+  fi
+}
+rules_label() { echo "${CC_NAME}_$1.0"; }
+# Where the peer reaches the container that runs rules N. Rules 1 keep the name they were first deployed under.
+rules_address() { if [ "$1" = 1 ]; then echo "chaincode:9999"; else echo "rules$1:9999"; fi; }
+# The file that holds the ID of the package the peer installs for rules N.
+rules_id_file() { if [ "$1" = 1 ]; then echo "$NODE/chaincode/package.id"; else echo "$NODE/chaincode/package-$1.id"; fi; }
 
 # The handles the node itself uses at the certificate authority. A person cannot have one of them.
 NODE_HANDLES="registrar people-registrar chat-service node-admin peer orderer"
